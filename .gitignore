@@ -1,0 +1,33 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Local 3GPP raw downloads & generated indexes
+/kb/raw/
+/kb/index/
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+/autotest/reports/
+
+# PCAP / runtime logs
+*.pcap
+*.pcapng
+/pcaps/
+/logs/
+
+# Frontend build intermediates
+/web/node_modules/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
