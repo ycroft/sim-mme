@@ -1,0 +1,318 @@
+-- **************************************************************
+--
+-- 3GPP TS 36.413 (Release 15/16) S1AP ASN.1 Subset
+-- Contains S1AP-CommonDataTypes, S1AP-Constants (core LTE + EN-DC),
+-- and core S1AP-PDU-Descriptions excerpt for offline tooling tests.
+--
+-- **************************************************************
+
+S1AP-CommonDataTypes {
+itu-t (0) identified-organization (4) etsi (0) mobileDomain (0)
+eps-Access (21) modules (3) s1ap (1) version1 (1) s1ap-CommonDataTypes (3) }
+
+DEFINITIONS AUTOMATIC TAGS ::=
+
+BEGIN
+
+Criticality ::= ENUMERATED { reject, ignore, notify }
+
+Presence ::= ENUMERATED { optional, conditional, mandatory }
+
+PrivateIE-ID ::= CHOICE {
+	local				INTEGER (0..65535),
+	global				OBJECT IDENTIFIER
+}
+
+ProcedureCode ::= INTEGER (0..255)
+
+ProtocolExtensionID ::= INTEGER (0..65535)
+
+ProtocolIE-ID ::= INTEGER (0..65535)
+
+TriggeringMessage ::= ENUMERATED { initiating-message, successful-outcome, unsuccessfull-outcome }
+
+END
+
+-- **************************************************************
+--
+-- Constant definitions (TS 36.413 Section 9.3.6 excerpt)
+--
+-- **************************************************************
+
+S1AP-Constants {
+itu-t (0) identified-organization (4) etsi (0) mobileDomain (0)
+eps-Access (21) modules (3) s1ap (1) version1 (1) s1ap-Constants (4) }
+
+DEFINITIONS AUTOMATIC TAGS ::=
+
+BEGIN
+
+IMPORTS
+	ProcedureCode,
+	ProtocolIE-ID
+FROM S1AP-CommonDataTypes;
+
+-- **************************************************************
+-- Elementary Procedures
+-- **************************************************************
+
+id-HandoverPreparation									ProcedureCode ::= 0
+id-HandoverResourceAllocation							ProcedureCode ::= 1
+id-HandoverNotification									ProcedureCode ::= 2
+id-PathSwitchRequest									ProcedureCode ::= 3
+id-HandoverCancel										ProcedureCode ::= 4
+id-E-RABSetup											ProcedureCode ::= 5
+id-E-RABModify											ProcedureCode ::= 6
+id-E-RABRelease											ProcedureCode ::= 7
+id-E-RABReleaseIndication								ProcedureCode ::= 8
+id-InitialContextSetup									ProcedureCode ::= 9
+id-Paging												ProcedureCode ::= 10
+id-downlinkNASTransport									ProcedureCode ::= 11
+id-initialUEMessage										ProcedureCode ::= 12
+id-uplinkNASTransport									ProcedureCode ::= 13
+id-Reset												ProcedureCode ::= 14
+id-ErrorIndication										ProcedureCode ::= 15
+id-NASNonDeliveryIndication								ProcedureCode ::= 16
+id-S1Setup												ProcedureCode ::= 17
+id-UEContextReleaseRequest								ProcedureCode ::= 18
+id-DownlinkS1cdma2000tunnelling							ProcedureCode ::= 19
+id-UplinkS1cdma2000tunnelling							ProcedureCode ::= 20
+id-UEContextModification								ProcedureCode ::= 21
+id-UECapabilityInfoIndication							ProcedureCode ::= 22
+id-UEContextRelease										ProcedureCode ::= 23
+id-eNBStatusTransfer									ProcedureCode ::= 24
+id-MMEStatusTransfer									ProcedureCode ::= 25
+id-DeactivateTrace										ProcedureCode ::= 26
+id-TraceStart											ProcedureCode ::= 27
+id-TraceFailureIndication								ProcedureCode ::= 28
+id-ENBConfigurationUpdate								ProcedureCode ::= 29
+id-MMEConfigurationUpdate								ProcedureCode ::= 30
+id-LocationReportingControl								ProcedureCode ::= 31
+id-LocationReportingFailureIndication					ProcedureCode ::= 32
+id-LocationReport										ProcedureCode ::= 33
+id-OverloadStart										ProcedureCode ::= 34
+id-OverloadStop											ProcedureCode ::= 35
+id-WriteReplaceWarning									ProcedureCode ::= 36
+id-eNBDirectInformationTransfer							ProcedureCode ::= 37
+id-MMEDirectInformationTransfer							ProcedureCode ::= 38
+id-PrivateMessage										ProcedureCode ::= 39
+id-eNBConfigurationTransfer								ProcedureCode ::= 40
+id-MMEConfigurationTransfer								ProcedureCode ::= 41
+id-CellTrafficTrace										ProcedureCode ::= 42
+id-Kill													ProcedureCode ::= 43
+id-downlinkUEAssociatedLPPaTransport					ProcedureCode ::= 44
+id-uplinkUEAssociatedLPPaTransport						ProcedureCode ::= 45
+id-downlinkNonUEAssociatedLPPaTransport					ProcedureCode ::= 46
+id-uplinkNonUEAssociatedLPPaTransport					ProcedureCode ::= 47
+id-UERadioCapabilityMatch								ProcedureCode ::= 48
+id-PWSRestartIndication									ProcedureCode ::= 49
+id-E-RABModificationIndication							ProcedureCode ::= 50
+id-PWSFailureIndication									ProcedureCode ::= 51
+id-RerouteNASRequest									ProcedureCode ::= 52
+id-UEContextModificationIndication						ProcedureCode ::= 53
+id-ConnectionEstablishmentIndication					ProcedureCode ::= 54
+id-UEContextSuspend										ProcedureCode ::= 55
+id-UEContextResume										ProcedureCode ::= 56
+id-NASDeliveryIndication								ProcedureCode ::= 57
+id-RetrieveUEInformation								ProcedureCode ::= 58
+id-UEInformationTransfer								ProcedureCode ::= 59
+id-eNBCPRelocationIndication							ProcedureCode ::= 60
+id-MMECPRelocationIndication							ProcedureCode ::= 61
+id-SecondaryRATDataUsageReport							ProcedureCode ::= 62
+
+-- **************************************************************
+-- Extension Constants
+-- **************************************************************
+
+maxPrivateIEs											INTEGER ::= 65535
+maxProtocolExtensions									INTEGER ::= 65535
+maxProtocolIEs											INTEGER ::= 65535
+
+-- **************************************************************
+-- Lists
+-- **************************************************************
+
+maxnoofCSGs												INTEGER ::= 256
+maxnoofE-RABs											INTEGER ::= 256
+maxnoofTAIs												INTEGER ::= 256
+maxnoofTACs												INTEGER ::= 256
+maxnoofErrors											INTEGER ::= 256
+maxnoofBPLMNs											INTEGER ::= 6
+maxnoofPLMNsPerMME										INTEGER ::= 32
+maxnoofEPLMNs											INTEGER ::= 15
+maxnoofEPLMNsPlusOne									INTEGER ::= 16
+maxnoofForbLACs											INTEGER ::= 4096
+maxnoofForbTACs											INTEGER ::= 4096
+maxnoofIndividualS1ConnectionsToReset					INTEGER ::= 256
+maxnoofCells											INTEGER ::= 16
+maxnoofTAIforWarning									INTEGER ::= 65535
+maxnoofCellID											INTEGER ::= 65535
+maxnoofEmergencyAreaID									INTEGER ::= 65535
+maxnoofCellinTAI										INTEGER ::= 65535
+maxnoofCellinEAI										INTEGER ::= 65535
+maxnoofeNBX2TLAs										INTEGER ::= 2
+maxnoofRATs												INTEGER ::= 8
+maxnoofGroupIDs											INTEGER ::= 65535
+maxnoofMMECs											INTEGER ::= 256
+
+-- **************************************************************
+-- Core & EN-DC Protocol IEs
+-- **************************************************************
+
+id-MME-UE-S1AP-ID										ProtocolIE-ID ::= 0
+id-HandoverType											ProtocolIE-ID ::= 1
+id-Cause												ProtocolIE-ID ::= 2
+id-SourceID												ProtocolIE-ID ::= 3
+id-TargetID												ProtocolIE-ID ::= 4
+id-eNB-UE-S1AP-ID										ProtocolIE-ID ::= 8
+id-E-RABSubjecttoDataForwardingList						ProtocolIE-ID ::= 12
+id-E-RABtoReleaseListHOCmd								ProtocolIE-ID ::= 13
+id-E-RABDataForwardingItem								ProtocolIE-ID ::= 14
+id-E-RABReleaseItemBearerRelComp						ProtocolIE-ID ::= 15
+id-E-RABToBeSetupListBearerSUReq						ProtocolIE-ID ::= 16
+id-E-RABToBeSetupItemBearerSUReq						ProtocolIE-ID ::= 17
+id-E-RABAdmittedList									ProtocolIE-ID ::= 18
+id-E-RABFailedToSetupListHOReqAck						ProtocolIE-ID ::= 19
+id-E-RABAdmittedItem									ProtocolIE-ID ::= 20
+id-E-RABFailedtoSetupItemHOReqAck						ProtocolIE-ID ::= 21
+id-E-RABToBeSwitchedDLList								ProtocolIE-ID ::= 22
+id-E-RABToBeSwitchedDLItem								ProtocolIE-ID ::= 23
+id-E-RABToBeSetupListCtxtSUReq							ProtocolIE-ID ::= 24
+id-NAS-PDU												ProtocolIE-ID ::= 26
+id-E-RABSetupListBearerSURes							ProtocolIE-ID ::= 28
+id-E-RABFailedToSetupListBearerSURes					ProtocolIE-ID ::= 29
+id-E-RABToBeModifiedListBearerModReq					ProtocolIE-ID ::= 30
+id-E-RABModifyListBearerModRes							ProtocolIE-ID ::= 31
+id-E-RABFailedToModifyList								ProtocolIE-ID ::= 32
+id-E-RABToBeReleasedList								ProtocolIE-ID ::= 33
+id-E-RABFailedToReleaseList								ProtocolIE-ID ::= 34
+id-E-RABItem											ProtocolIE-ID ::= 35
+id-E-RABToBeModifiedItemBearerModReq					ProtocolIE-ID ::= 36
+id-E-RABModifyItemBearerModRes							ProtocolIE-ID ::= 37
+id-E-RABSetupItemBearerSURes							ProtocolIE-ID ::= 39
+id-SecurityContext										ProtocolIE-ID ::= 40
+id-HandoverRestrictionList								ProtocolIE-ID ::= 41
+id-UEPagingID											ProtocolIE-ID ::= 43
+id-pagingDRX											ProtocolIE-ID ::= 44
+id-TAIList												ProtocolIE-ID ::= 46
+id-TAIItem												ProtocolIE-ID ::= 47
+id-E-RABFailedToSetupListCtxtSURes						ProtocolIE-ID ::= 48
+id-E-RABSetupItemCtxtSURes								ProtocolIE-ID ::= 50
+id-E-RABSetupListCtxtSURes								ProtocolIE-ID ::= 51
+id-E-RABToBeSetupItemCtxtSUReq							ProtocolIE-ID ::= 52
+id-E-RABToBeSetupListHOReq								ProtocolIE-ID ::= 53
+id-E-RABToBeSetupItemHOReq								ProtocolIE-ID ::= 54
+id-CriticalityDiagnostics								ProtocolIE-ID ::= 58
+id-Global-ENB-ID										ProtocolIE-ID ::= 59
+id-eNBname												ProtocolIE-ID ::= 60
+id-MMEname												ProtocolIE-ID ::= 61
+id-SupportedTAs											ProtocolIE-ID ::= 64
+id-TimeToWait											ProtocolIE-ID ::= 65
+id-uEaggregateMaximumBitrate							ProtocolIE-ID ::= 66
+id-TAI													ProtocolIE-ID ::= 67
+id-E-RABReleaseListBearerRelComp						ProtocolIE-ID ::= 69
+id-SecurityKey											ProtocolIE-ID ::= 73
+id-UERadioCapability									ProtocolIE-ID ::= 74
+id-GUMMEI-ID											ProtocolIE-ID ::= 75
+id-UEIdentityIndexValue									ProtocolIE-ID ::= 80
+id-RelativeMMECapacity									ProtocolIE-ID ::= 87
+id-UE-associatedLogicalS1-ConnectionItem				ProtocolIE-ID ::= 91
+id-ResetType											ProtocolIE-ID ::= 92
+id-UE-associatedLogicalS1-ConnectionListResAck			ProtocolIE-ID ::= 93
+id-E-RABToBeSwitchedULItem								ProtocolIE-ID ::= 94
+id-E-RABToBeSwitchedULList								ProtocolIE-ID ::= 95
+id-S-TMSI												ProtocolIE-ID ::= 96
+id-UE-S1AP-IDs											ProtocolIE-ID ::= 99
+id-EUTRAN-CGI											ProtocolIE-ID ::= 100
+id-OverloadResponse										ProtocolIE-ID ::= 101
+id-Source-ToTarget-TransparentContainer					ProtocolIE-ID ::= 104
+id-ServedGUMMEIs										ProtocolIE-ID ::= 105
+id-SubscriberProfileIDforRFP							ProtocolIE-ID ::= 106
+id-UESecurityCapabilities								ProtocolIE-ID ::= 107
+id-CNDomain												ProtocolIE-ID ::= 109
+id-E-RABReleasedList									ProtocolIE-ID ::= 110
+id-Target-ToSource-TransparentContainer					ProtocolIE-ID ::= 123
+id-RRC-Establishment-Cause								ProtocolIE-ID ::= 134
+id-DefaultPagingDRX										ProtocolIE-ID ::= 137
+id-Masked-IMEISV										ProtocolIE-ID ::= 192
+id-E-RABToBeModifiedListBearerModInd					ProtocolIE-ID ::= 199
+id-E-RABToBeModifiedItemBearerModInd					ProtocolIE-ID ::= 200
+id-E-RABNotToBeModifiedListBearerModInd					ProtocolIE-ID ::= 201
+id-E-RABNotToBeModifiedItemBearerModInd					ProtocolIE-ID ::= 202
+id-E-RABModifyListBearerModConf							ProtocolIE-ID ::= 203
+id-E-RABModifyItemBearerModConf							ProtocolIE-ID ::= 204
+id-E-RABFailedToModifyListBearerModConf					ProtocolIE-ID ::= 205
+id-E-RABToBeReleasedListBearerModConf					ProtocolIE-ID ::= 210
+id-DL-CP-SecurityInformation							ProtocolIE-ID ::= 253
+id-extended-uEaggregateMaximumBitRateDL					ProtocolIE-ID ::= 259
+id-extended-uEaggregateMaximumBitRateUL					ProtocolIE-ID ::= 260
+id-NRrestrictioninEPSasSecondaryRAT						ProtocolIE-ID ::= 261
+id-SecondaryRATDataUsageReportList						ProtocolIE-ID ::= 264
+id-SecondaryRATDataUsageReportItem						ProtocolIE-ID ::= 265
+id-HandoverFlag											ProtocolIE-ID ::= 266
+id-E-RABUsageReportItem									ProtocolIE-ID ::= 267
+id-SecondaryRATDataUsageRequest							ProtocolIE-ID ::= 268
+id-NRUESecurityCapabilities								ProtocolIE-ID ::= 269
+
+END
+
+-- **************************************************************
+--
+-- Core S1AP-PDU-Descriptions excerpt (TS 36.413 Section 9.3.2)
+--
+-- **************************************************************
+
+S1AP-PDU-Descriptions-Subset {
+itu-t (0) identified-organization (4) etsi (0) mobileDomain (0)
+eps-Access (21) modules (3) s1ap (1) version1 (1) s1ap-PDU-Descriptions (0) }
+
+DEFINITIONS AUTOMATIC TAGS ::=
+
+BEGIN
+
+IMPORTS
+	Criticality,
+	ProcedureCode
+FROM S1AP-CommonDataTypes;
+
+S1AP-ELEMENTARY-PROCEDURE ::= CLASS {
+	&InitiatingMessage,
+	&SuccessfulOutcome							OPTIONAL,
+	&UnsuccessfulOutcome						OPTIONAL,
+	&procedureCode			ProcedureCode		UNIQUE,
+	&criticality			Criticality			DEFAULT ignore
+}
+WITH SYNTAX {
+	INITIATING MESSAGE		&InitiatingMessage
+	[SUCCESSFUL OUTCOME		&SuccessfulOutcome]
+	[UNSUCCESSFUL OUTCOME	&UnsuccessfulOutcome]
+	PROCEDURE CODE			&procedureCode
+	[CRITICALITY			&criticality]
+}
+
+S1AP-PDU ::= CHOICE {
+	initiatingMessage		InitiatingMessage,
+	successfulOutcome		SuccessfulOutcome,
+	unsuccessfulOutcome		UnsuccessfulOutcome,
+	...
+}
+
+InitiatingMessage ::= SEQUENCE {
+	procedureCode			S1AP-ELEMENTARY-PROCEDURE.&procedureCode		({S1AP-ELEMENTARY-PROCEDURES}),
+	criticality				S1AP-ELEMENTARY-PROCEDURE.&criticality			({S1AP-ELEMENTARY-PROCEDURES}{@procedureCode}),
+	value					S1AP-ELEMENTARY-PROCEDURE.&InitiatingMessage	({S1AP-ELEMENTARY-PROCEDURES}{@procedureCode})
+}
+
+SuccessfulOutcome ::= SEQUENCE {
+	procedureCode			S1AP-ELEMENTARY-PROCEDURE.&procedureCode		({S1AP-ELEMENTARY-PROCEDURES}),
+	criticality				S1AP-ELEMENTARY-PROCEDURE.&criticality			({S1AP-ELEMENTARY-PROCEDURES}{@procedureCode}),
+	value					S1AP-ELEMENTARY-PROCEDURE.&SuccessfulOutcome	({S1AP-ELEMENTARY-PROCEDURES}{@procedureCode})
+}
+
+UnsuccessfulOutcome ::= SEQUENCE {
+	procedureCode			S1AP-ELEMENTARY-PROCEDURE.&procedureCode		({S1AP-ELEMENTARY-PROCEDURES}),
+	criticality				S1AP-ELEMENTARY-PROCEDURE.&criticality			({S1AP-ELEMENTARY-PROCEDURES}{@procedureCode}),
+	value					S1AP-ELEMENTARY-PROCEDURE.&UnsuccessfulOutcome	({S1AP-ELEMENTARY-PROCEDURES}{@procedureCode})
+}
+
+END

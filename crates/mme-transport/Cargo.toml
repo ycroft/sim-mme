@@ -1,0 +1,16 @@
+[package]
+name = "mme-transport"
+description = "Cross-platform S1-MME (SCTP) and S1-U (UDP/TUN) transport abstraction layer for mme-simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+crc32c = { workspace = true }
+mme-common = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

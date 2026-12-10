@@ -1,0 +1,228 @@
+{
+  "spec": "3GPP TS 23.203",
+  "release": "Rel-15/16",
+  "section": "Table 6.1.7",
+  "description": "Standardized QCI characteristics with recommended GSMA IR.34 / RFC 4594 DSCP markings for S1-U transport",
+  "profiles": [
+    {
+      "qci": 1,
+      "resource_type": "GBR",
+      "priority": 2.0,
+      "pdb_ms": 100,
+      "pelr": "1e-2",
+      "recommended_dscp": "EF",
+      "dscp_value": 46,
+      "example_services": "Conversational Voice (VoLTE)"
+    },
+    {
+      "qci": 2,
+      "resource_type": "GBR",
+      "priority": 4.0,
+      "pdb_ms": 150,
+      "pelr": "1e-3",
+      "recommended_dscp": "AF41",
+      "dscp_value": 34,
+      "example_services": "Conversational Video (Live Streaming)"
+    },
+    {
+      "qci": 3,
+      "resource_type": "GBR",
+      "priority": 3.0,
+      "pdb_ms": 50,
+      "pelr": "1e-3",
+      "recommended_dscp": "EF",
+      "dscp_value": 46,
+      "example_services": "Real Time Gaming, V2X messages, Electricity distribution"
+    },
+    {
+      "qci": 4,
+      "resource_type": "GBR",
+      "priority": 5.0,
+      "pdb_ms": 300,
+      "pelr": "1e-6",
+      "recommended_dscp": "AF31",
+      "dscp_value": 26,
+      "example_services": "Non-Conversational Video (Buffered Streaming)"
+    },
+    {
+      "qci": 5,
+      "resource_type": "Non-GBR",
+      "priority": 1.0,
+      "pdb_ms": 100,
+      "pelr": "1e-6",
+      "recommended_dscp": "CS5",
+      "dscp_value": 40,
+      "example_services": "IMS Signalling"
+    },
+    {
+      "qci": 6,
+      "resource_type": "Non-GBR",
+      "priority": 6.0,
+      "pdb_ms": 300,
+      "pelr": "1e-6",
+      "recommended_dscp": "AF21",
+      "dscp_value": 18,
+      "example_services": "Video (Buffered Streaming), TCP-based (www, e-mail, chat, ftp)"
+    },
+    {
+      "qci": 7,
+      "resource_type": "Non-GBR",
+      "priority": 7.0,
+      "pdb_ms": 100,
+      "pelr": "1e-3",
+      "recommended_dscp": "AF11",
+      "dscp_value": 10,
+      "example_services": "Voice, Video (Live Streaming), Interactive Gaming"
+    },
+    {
+      "qci": 8,
+      "resource_type": "Non-GBR",
+      "priority": 8.0,
+      "pdb_ms": 300,
+      "pelr": "1e-6",
+      "recommended_dscp": "BE",
+      "dscp_value": 0,
+      "example_services": "Video (Buffered Streaming), TCP-based default broadband"
+    },
+    {
+      "qci": 9,
+      "resource_type": "Non-GBR",
+      "priority": 9.0,
+      "pdb_ms": 300,
+      "pelr": "1e-6",
+      "recommended_dscp": "BE",
+      "dscp_value": 0,
+      "example_services": "Default EPS Bearer (Best-effort internet)"
+    },
+    {
+      "qci": 65,
+      "resource_type": "GBR",
+      "priority": 0.7,
+      "pdb_ms": 75,
+      "pelr": "1e-2",
+      "recommended_dscp": "EF",
+      "dscp_value": 46,
+      "example_services": "Mission Critical user plane Push To Talk voice (MCPTT)"
+    },
+    {
+      "qci": 66,
+      "resource_type": "GBR",
+      "priority": 2.0,
+      "pdb_ms": 100,
+      "pelr": "1e-2",
+      "recommended_dscp": "EF",
+      "dscp_value": 46,
+      "example_services": "Non-Mission-Critical user plane Push To Talk voice"
+    },
+    {
+      "qci": 67,
+      "resource_type": "GBR",
+      "priority": 1.5,
+      "pdb_ms": 100,
+      "pelr": "1e-3",
+      "recommended_dscp": "AF41",
+      "dscp_value": 34,
+      "example_services": "Mission Critical Video user plane"
+    },
+    {
+      "qci": 69,
+      "resource_type": "Non-GBR",
+      "priority": 0.5,
+      "pdb_ms": 60,
+      "pelr": "1e-6",
+      "recommended_dscp": "CS5",
+      "dscp_value": 40,
+      "example_services": "Mission Critical delay sensitive signalling (MCPTT signalling)"
+    },
+    {
+      "qci": 70,
+      "resource_type": "Non-GBR",
+      "priority": 5.5,
+      "pdb_ms": 200,
+      "pelr": "1e-6",
+      "recommended_dscp": "AF31",
+      "dscp_value": 26,
+      "example_services": "Mission Critical Data"
+    },
+    {
+      "qci": 75,
+      "resource_type": "GBR",
+      "priority": 2.5,
+      "pdb_ms": 50,
+      "pelr": "1e-2",
+      "recommended_dscp": "EF",
+      "dscp_value": 46,
+      "example_services": "V2X messages"
+    },
+    {
+      "qci": 79,
+      "resource_type": "Non-GBR",
+      "priority": 6.5,
+      "pdb_ms": 50,
+      "pelr": "1e-2",
+      "recommended_dscp": "AF21",
+      "dscp_value": 18,
+      "example_services": "V2X messages"
+    },
+    {
+      "qci": 80,
+      "resource_type": "Non-GBR",
+      "priority": 6.8,
+      "pdb_ms": 10,
+      "pelr": "1e-6",
+      "recommended_dscp": "AF21",
+      "dscp_value": 18,
+      "example_services": "Low latency eMBB applications; Augmented Reality"
+    },
+    {
+      "qci": 82,
+      "resource_type": "Delay-critical GBR",
+      "priority": 1.9,
+      "pdb_ms": 10,
+      "pelr": "1e-4",
+      "recommended_dscp": "EF",
+      "dscp_value": 46,
+      "example_services": "Discrete Automation (small packets, max burst 255 bytes)"
+    },
+    {
+      "qci": 83,
+      "resource_type": "Delay-critical GBR",
+      "priority": 2.2,
+      "pdb_ms": 10,
+      "pelr": "1e-4",
+      "recommended_dscp": "EF",
+      "dscp_value": 46,
+      "example_services": "Discrete Automation (big packets, max burst 1354 bytes)"
+    },
+    {
+      "qci": 84,
+      "resource_type": "Delay-critical GBR",
+      "priority": 2.4,
+      "pdb_ms": 30,
+      "pelr": "1e-5",
+      "recommended_dscp": "EF",
+      "dscp_value": 46,
+      "example_services": "Intelligent Transport Systems (max burst 1354 bytes)"
+    },
+    {
+      "qci": 85,
+      "resource_type": "Delay-critical GBR",
+      "priority": 2.1,
+      "pdb_ms": 5,
+      "pelr": "1e-5",
+      "recommended_dscp": "EF",
+      "dscp_value": 46,
+      "example_services": "Electricity Distribution - high voltage (max burst 255 bytes)"
+    },
+    {
+      "qci": 86,
+      "resource_type": "Delay-critical GBR",
+      "priority": 1.8,
+      "pdb_ms": 5,
+      "pelr": "1e-4",
+      "recommended_dscp": "EF",
+      "dscp_value": 46,
+      "example_services": "V2X Advanced Driving: Collision Avoidance / Platooning (Rel-16, max burst 1354 bytes)"
+    }
+  ]
+}

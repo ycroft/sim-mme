@@ -1,0 +1,199 @@
+{
+  "spec": "3GPP TS 33.401 Annex A (Release 15/16)",
+  "algorithm": "HMAC-SHA-256 KDF: HMAC-SHA256(Key, S), where S = FC || P0 || L0 || P1 || L1 || ...",
+  "source_aka_vector": "TS 35.207 Test Set 1 (CK, IK, SQN^AK)",
+  "verified_by": "Python stdlib hmac + hashlib.sha256",
+  "vectors": [
+    {
+      "name": "K_ASME (TS 33.401 Annex A.2)",
+      "fc": "0x10",
+      "key_name": "CK || IK",
+      "key": "b40ba9a3c58b2a05bbf0d987b21bf8cbf769bcd751044604127672711c6d3441",
+      "params": [
+        {
+          "name": "SN_ID (MCC=001, MNC=01)",
+          "value": "00f110",
+          "length_bytes": 3
+        },
+        {
+          "name": "SQN_XOR_AK",
+          "value": "55f328b43577",
+          "length_bytes": 6
+        }
+      ],
+      "s_bytes": "1000f110000355f328b435770006",
+      "output_256": "48579af8781c742d5120e6ed8ccac13193f38c53ab7aa69396f49ca6e1b0562d"
+    },
+    {
+      "name": "K_NASenc (128-EEA1 / SNOW 3G, TS 33.401 Annex A.7)",
+      "fc": "0x15",
+      "key_name": "K_ASME",
+      "key": "48579af8781c742d5120e6ed8ccac13193f38c53ab7aa69396f49ca6e1b0562d",
+      "params": [
+        {
+          "name": "Algorithm Type Distinguisher (N-NAS-enc-alg)",
+          "value": "01",
+          "length_bytes": 1
+        },
+        {
+          "name": "Algorithm Identity (EEA1=0x01)",
+          "value": "01",
+          "length_bytes": 1
+        }
+      ],
+      "s_bytes": "15010001010001",
+      "output_256": "2341c3be1dacb47598dec3d4162e7efc19d0d29d65c012d95264356451b17f25",
+      "output_128_truncated": "19d0d29d65c012d95264356451b17f25"
+    },
+    {
+      "name": "K_NASenc (128-EEA2 / AES, TS 33.401 Annex A.7)",
+      "fc": "0x15",
+      "key_name": "K_ASME",
+      "key": "48579af8781c742d5120e6ed8ccac13193f38c53ab7aa69396f49ca6e1b0562d",
+      "params": [
+        {
+          "name": "Algorithm Type Distinguisher (N-NAS-enc-alg)",
+          "value": "01",
+          "length_bytes": 1
+        },
+        {
+          "name": "Algorithm Identity (EEA2=0x02)",
+          "value": "02",
+          "length_bytes": 1
+        }
+      ],
+      "s_bytes": "15010001020001",
+      "output_256": "b61e09911502c6e4003623a851034de1e183be270c6611b50efdfb106184d03c",
+      "output_128_truncated": "e183be270c6611b50efdfb106184d03c"
+    },
+    {
+      "name": "K_NASenc (128-EEA3 / ZUC, TS 33.401 Annex A.7)",
+      "fc": "0x15",
+      "key_name": "K_ASME",
+      "key": "48579af8781c742d5120e6ed8ccac13193f38c53ab7aa69396f49ca6e1b0562d",
+      "params": [
+        {
+          "name": "Algorithm Type Distinguisher (N-NAS-enc-alg)",
+          "value": "01",
+          "length_bytes": 1
+        },
+        {
+          "name": "Algorithm Identity (EEA3=0x03)",
+          "value": "03",
+          "length_bytes": 1
+        }
+      ],
+      "s_bytes": "15010001030001",
+      "output_256": "7d4dcb2047b02994cace95b8b643acd88ad70d4ceaa9227d6e6d181d6e3a41a1",
+      "output_128_truncated": "8ad70d4ceaa9227d6e6d181d6e3a41a1"
+    },
+    {
+      "name": "K_NASint (128-EIA1 / SNOW 3G, TS 33.401 Annex A.7)",
+      "fc": "0x15",
+      "key_name": "K_ASME",
+      "key": "48579af8781c742d5120e6ed8ccac13193f38c53ab7aa69396f49ca6e1b0562d",
+      "params": [
+        {
+          "name": "Algorithm Type Distinguisher (N-NAS-int-alg)",
+          "value": "02",
+          "length_bytes": 1
+        },
+        {
+          "name": "Algorithm Identity (EIA1=0x01)",
+          "value": "01",
+          "length_bytes": 1
+        }
+      ],
+      "s_bytes": "15020001010001",
+      "output_256": "105d519d85d4c6c506c7ba592ea9fc788a882867a02f0cac58a00ae499b83f86",
+      "output_128_truncated": "8a882867a02f0cac58a00ae499b83f86"
+    },
+    {
+      "name": "K_NASint (128-EIA2 / AES, TS 33.401 Annex A.7)",
+      "fc": "0x15",
+      "key_name": "K_ASME",
+      "key": "48579af8781c742d5120e6ed8ccac13193f38c53ab7aa69396f49ca6e1b0562d",
+      "params": [
+        {
+          "name": "Algorithm Type Distinguisher (N-NAS-int-alg)",
+          "value": "02",
+          "length_bytes": 1
+        },
+        {
+          "name": "Algorithm Identity (EIA2=0x02)",
+          "value": "02",
+          "length_bytes": 1
+        }
+      ],
+      "s_bytes": "15020001020001",
+      "output_256": "2e1f26fd016ee20bd8a0ca8014c3f7c33d6da7d07a29c8a36527b36eeda82364",
+      "output_128_truncated": "3d6da7d07a29c8a36527b36eeda82364"
+    },
+    {
+      "name": "K_NASint (128-EIA3 / ZUC, TS 33.401 Annex A.7)",
+      "fc": "0x15",
+      "key_name": "K_ASME",
+      "key": "48579af8781c742d5120e6ed8ccac13193f38c53ab7aa69396f49ca6e1b0562d",
+      "params": [
+        {
+          "name": "Algorithm Type Distinguisher (N-NAS-int-alg)",
+          "value": "02",
+          "length_bytes": 1
+        },
+        {
+          "name": "Algorithm Identity (EIA3=0x03)",
+          "value": "03",
+          "length_bytes": 1
+        }
+      ],
+      "s_bytes": "15020001030001",
+      "output_256": "967d4d57dec7267116b38c25e751aaf88654849376e7b6abb9b0f0435a4e28b6",
+      "output_128_truncated": "8654849376e7b6abb9b0f0435a4e28b6"
+    },
+    {
+      "name": "K_eNB (Initial, TS 33.401 Annex A.3)",
+      "fc": "0x11",
+      "key_name": "K_ASME",
+      "key": "48579af8781c742d5120e6ed8ccac13193f38c53ab7aa69396f49ca6e1b0562d",
+      "params": [
+        {
+          "name": "Uplink NAS COUNT",
+          "value": "00000000",
+          "length_bytes": 4
+        }
+      ],
+      "s_bytes": "11000000000004",
+      "output_256": "8214c68f2c779346814e4095c5b38cae9f5485c38006d711c0a379c0ec58796b"
+    },
+    {
+      "name": "NH (NCC=1, SYNC-INPUT=K_eNB, TS 33.401 Annex A.4)",
+      "fc": "0x12",
+      "key_name": "K_ASME",
+      "key": "48579af8781c742d5120e6ed8ccac13193f38c53ab7aa69396f49ca6e1b0562d",
+      "params": [
+        {
+          "name": "SYNC-INPUT (K_eNB)",
+          "value": "8214c68f2c779346814e4095c5b38cae9f5485c38006d711c0a379c0ec58796b",
+          "length_bytes": 32
+        }
+      ],
+      "s_bytes": "128214c68f2c779346814e4095c5b38cae9f5485c38006d711c0a379c0ec58796b0020",
+      "output_256": "63cdac593db84e213657890abc6dc04b1c3854d21b877c4f2e5477a9d67b1b11"
+    },
+    {
+      "name": "NH (NCC=2, SYNC-INPUT=NH_1, TS 33.401 Annex A.4)",
+      "fc": "0x12",
+      "key_name": "K_ASME",
+      "key": "48579af8781c742d5120e6ed8ccac13193f38c53ab7aa69396f49ca6e1b0562d",
+      "params": [
+        {
+          "name": "SYNC-INPUT (NH_1)",
+          "value": "63cdac593db84e213657890abc6dc04b1c3854d21b877c4f2e5477a9d67b1b11",
+          "length_bytes": 32
+        }
+      ],
+      "s_bytes": "1263cdac593db84e213657890abc6dc04b1c3854d21b877c4f2e5477a9d67b1b110020",
+      "output_256": "2cdae3d1cfd679d49b38838080ab83fe07dc9927c07df43e891d4c801049aba4"
+    }
+  ]
+}

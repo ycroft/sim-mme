@@ -1,0 +1,21 @@
+[package]
+name = "mme-cli"
+description = "Main CLI entry point, configuration validation, local HSS tools, and runtime orchestrator for mme-simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mme-sim"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+mme-api = { workspace = true }
+mme-common = { workspace = true }
+mme-core = { workspace = true }
+mme-sim-enb = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

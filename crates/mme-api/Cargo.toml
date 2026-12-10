@@ -1,0 +1,18 @@
+[package]
+name = "mme-api"
+description = "HTTP REST, WebSocket event streaming, Prometheus metrics, and embedded Web UI server for mme-simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mme-common = { workspace = true }
+mme-core = { workspace = true }
+mme-fault = { workspace = true }
+mme-gtpu = { workspace = true }
+mme-pcap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

@@ -1,0 +1,15 @@
+[package]
+name = "mme-fault"
+description = "Programmable rule-based 3GPP signaling and protocol fault-injection engine for mme-simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mme-common = { workspace = true }
+mme-nas = { workspace = true }
+mme-s1ap = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

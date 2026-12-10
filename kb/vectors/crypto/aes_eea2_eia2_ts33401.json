@@ -1,0 +1,104 @@
+{
+  "spec": "3GPP TS 33.401 Annex B.1.3 (128-EEA2) & Annex B.2.3 (128-EIA2), RFC 4493",
+  "verified_by": "Pure-Python AES-128 CTR/CMAC + OpenSSL AES-128 CTR/CMAC cross-check",
+  "eea2_vectors": [
+    {
+      "name": "128-EEA2 Vector 1 (Uplink NAS Bearer=0, COUNT=0x00000001)",
+      "inputs": {
+        "key": "e183be270c6611b50efdfb106184d03c",
+        "count": "00000001",
+        "bearer": 0,
+        "direction": 0,
+        "plaintext": "075e230000000000000000000000000000000000",
+        "length_bytes": 20
+      },
+      "outputs": {
+        "iv": "00000001000000000000000000000000",
+        "keystream": "97277431b5d44f0e1d50271b2374ed61a7b3b73a",
+        "ciphertext": "90795731b5d44f0e1d50271b2374ed61a7b3b73a"
+      }
+    },
+    {
+      "name": "128-EEA2 Vector 2 (Downlink DRB Bearer=3, COUNT=0x398a59b4)",
+      "inputs": {
+        "key": "2bd6459f82c5b300952c49104881ff48",
+        "count": "398a59b4",
+        "bearer": 3,
+        "direction": 1,
+        "plaintext": "45000028000100004001f7c40a2d00020808080808004d57000100016162636465666768696a6b6c",
+        "length_bytes": 40
+      },
+      "outputs": {
+        "iv": "398a59b41c0000000000000000000000",
+        "keystream": "81df06066032fd22d4bdfa4d19ab721aac19c6b985c913ffd8b5cfb9575c92f0da85403ea68be1d5",
+        "ciphertext": "c4df062e6033fd2294bc0d8913867218a411ceb18dc95ea8d8b4cfb8363ef194bfe32756cfe18ab9"
+      }
+    },
+    {
+      "name": "128-EEA2 Vector 3 (Multi-block non-16-aligned, Bearer=15, DIR=0)",
+      "inputs": {
+        "key": "d3c5d592327fb11c4035c6680af8c6d1",
+        "count": "398a59b4",
+        "bearer": 15,
+        "direction": 0,
+        "plaintext": "981ba6824c1bfb1ab485472029b71d808ce33e2cc3c0b5fc1f3de8a6dc",
+        "length_bytes": 29
+      },
+      "outputs": {
+        "iv": "398a59b4780000000000000000000000",
+        "keystream": "6978ff2b2261e2151453063f22f0160e2eb1e4058359053a7cf32e007e",
+        "ciphertext": "f16359a96e7a190fa0d6411f0b470b8ea252da294099b0c663cec6a6a2"
+      }
+    }
+  ],
+  "eia2_vectors": [
+    {
+      "name": "128-EIA2 Vector 1 (Downlink Security Mode Command, Bearer=0, COUNT=0x00000000)",
+      "inputs": {
+        "key": "3d6da7d07a29c8a36527b36eeda82364",
+        "count": "00000000",
+        "bearer": 0,
+        "direction": 1,
+        "message": "00075d020002f0f0",
+        "length_bytes": 8
+      },
+      "outputs": {
+        "cmac_input_m": "000000000400000000075d020002f0f0",
+        "full_cmac_128": "daf3ae884a8508bd4524ef543c11a284",
+        "mac_i": "daf3ae88"
+      }
+    },
+    {
+      "name": "128-EIA2 Vector 2 (Uplink NAS Attach Complete, Bearer=0, COUNT=0x00000002)",
+      "inputs": {
+        "key": "3d6da7d07a29c8a36527b36eeda82364",
+        "count": "00000002",
+        "bearer": 0,
+        "direction": 0,
+        "message": "020743000352c200",
+        "length_bytes": 8
+      },
+      "outputs": {
+        "cmac_input_m": "0000000200000000020743000352c200",
+        "full_cmac_128": "5a9e5a7a5027d2c0810af417516e9e07",
+        "mac_i": "5a9e5a7a"
+      }
+    },
+    {
+      "name": "128-EIA2 Vector 3 (SRB1 Bearer=1, DIR=0, 16-byte aligned M)",
+      "inputs": {
+        "key": "2bd6459f82c5b300952c49104881ff48",
+        "count": "38a6f056",
+        "bearer": 1,
+        "direction": 0,
+        "message": "3332346263393861",
+        "length_bytes": 8
+      },
+      "outputs": {
+        "cmac_input_m": "38a6f056080000003332346263393861",
+        "full_cmac_128": "d0f410be8f818edbedccbfa27e757468",
+        "mac_i": "d0f410be"
+      }
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+[package]
+name = "mme-pcap"
+description = "Native zero-dependency PCAPNG real-time packet capture exporter for mme-simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+mme-common = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

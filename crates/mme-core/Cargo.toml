@@ -1,0 +1,20 @@
+[package]
+name = "mme-core"
+description = "eNB/UE/E-RAB state machines, EN-DC Option 3x orchestration, UE IP pool, and local HSS runtime for mme-simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dashmap = { workspace = true }
+mme-common = { workspace = true }
+mme-crypto = { workspace = true }
+mme-fault = { workspace = true }
+mme-gtpu = { workspace = true }
+mme-nas = { workspace = true }
+mme-pcap = { workspace = true }
+mme-s1ap = { workspace = true }
+mme-transport = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

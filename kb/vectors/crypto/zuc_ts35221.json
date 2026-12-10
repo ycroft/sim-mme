@@ -1,0 +1,94 @@
+{
+  "spec": "3GPP TS 35.221 / TS 35.222 / TS 35.223 (ZUC-128, 128-EEA3 & 128-EIA3)",
+  "verified_by": "Pure-Python ZUC-128 verified against official TS 35.222 Core TV1/TV2 + TS 35.223 128-EEA3 TS1 + 128-EIA3 TS2",
+  "zuc_core_vectors": [
+    {
+      "name": "TS 35.222 ZUC-128 Core Test Vector 1 (all-zero K & IV)",
+      "inputs": {
+        "key": "00000000000000000000000000000000",
+        "iv": "00000000000000000000000000000000"
+      },
+      "outputs": {
+        "z1": "27bede74",
+        "z2": "018082da"
+      }
+    },
+    {
+      "name": "TS 35.222 ZUC-128 Core Test Vector 2 (all-0xFF K & IV)",
+      "inputs": {
+        "key": "ffffffffffffffffffffffffffffffff",
+        "iv": "ffffffffffffffffffffffffffffffff"
+      },
+      "outputs": {
+        "z1": "0657cfa0",
+        "z2": "7096398b"
+      }
+    }
+  ],
+  "eea3_vectors": [
+    {
+      "name": "TS 35.223 128-EEA3 Official Test Set 1 (193 bits)",
+      "inputs": {
+        "key": "173d14ba5003731d7a60049470f00a29",
+        "count": "66035492",
+        "bearer": 15,
+        "direction": 0,
+        "length_bits": 193,
+        "plaintext": "6cf65340735552ab0c9752fa6f9025fe0bd675d9005875b200"
+      },
+      "outputs": {
+        "iv": "66035492780000006603549278000000",
+        "keystream": "ca3e0c8619aed798a66b77e2b077a16a05379169307bf97a10",
+        "ciphertext": "a6c85fc66afb8533aafc2518dfe784940ee1e4b030238cc800"
+      }
+    },
+    {
+      "name": "LTE 128-EEA3 NAS Vector (K_NASenc from TS 35.207 TS1, Bearer=0, DIR=0)",
+      "inputs": {
+        "key": "8ad70d4ceaa9227d6e6d181d6e3a41a1",
+        "count": "00000001",
+        "bearer": 0,
+        "direction": 0,
+        "length_bits": 160,
+        "plaintext": "075e230000000000000000000000000000000000"
+      },
+      "outputs": {
+        "iv": "00000001000000000000000100000000",
+        "keystream": "7887ad9394440df6935f53cc58cd52104d908582",
+        "ciphertext": "7fd98e9394440df6935f53cc58cd52104d908582"
+      }
+    }
+  ],
+  "eia3_vectors": [
+    {
+      "name": "TS 35.223 128-EIA3 Official Test Set 2 (577 bits)",
+      "inputs": {
+        "key": "c9e6cec4607c72db000aefa88385ab0a",
+        "count": "a94059da",
+        "bearer": 10,
+        "direction": 1,
+        "length_bits": 577,
+        "message": "983b41d47d780c9e1ad11d7eb70391b1de0b35da2dc62f83e7b78d6306ca0ea07e941b7be91348f9fcb170e2217fecd97f9f68adb16e5d7d21e569d280ed775cebde3f4093c5388100"
+      },
+      "outputs": {
+        "iv": "a94059da50000000294059da50008000",
+        "mac_i": "fae8ff0b"
+      }
+    },
+    {
+      "name": "LTE 128-EIA3 NAS Vector (K_NASint from TS 35.207 TS1, Bearer=0, DIR=1)",
+      "inputs": {
+        "key": "8654849376e7b6abb9b0f0435a4e28b6",
+        "count": "00000000",
+        "bearer": 0,
+        "direction": 1,
+        "length_bits": 64,
+        "message": "00075d020002f0f0"
+      },
+      "outputs": {
+        "iv": "00000000000000008000000000008000",
+        "mac_i": "193086b0"
+      }
+    }
+  ]
+}

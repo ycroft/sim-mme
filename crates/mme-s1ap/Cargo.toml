@@ -1,0 +1,12 @@
+[package]
+name = "mme-s1ap"
+description = "3GPP TS 36.413 S1AP ASN.1 APER codec and IE fault-injection hooks for mme-simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+mme-common = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

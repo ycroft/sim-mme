@@ -1,0 +1,16 @@
+[package]
+name = "mme-gtpu"
+description = "3GPP TS 29.281 GTPv1-U codec, lock-free TEID routing table, and dual-mode S1-U traffic engine for mme-simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arc-swap = { workspace = true }
+bytes = { workspace = true }
+dashmap = { workspace = true }
+mme-common = { workspace = true }
+mme-pcap = { workspace = true }
+mme-transport = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

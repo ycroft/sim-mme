@@ -1,0 +1,51 @@
+# Default configuration for mme-simulator (3GPP Release 15 / EN-DC Option 3x)
+
+[mme]
+name = "mme-sim-01"
+plmn = { mcc = "001", mnc = "01" }
+mmegi = 32768               # 0x8000
+mmec = 1                    # 0x01
+relative_capacity = 255
+supported_tacs = [1, 2, 7]
+
+[s1_mme]
+bind_addr = "0.0.0.0"
+port = 36412
+# Available backends: "userspace_raw" | "userspace_npcap" | "lksctp" | "memory"
+sctp_backend = "userspace_raw"
+# Required when sctp_backend = "userspace_npcap" (recommended on Windows with real eNB):
+# npcap_interface = "\\Device\\NPF_{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}"
+# virtual_ip = "192.168.100.10"
+# vlan_id = 100
+outbound_streams = 16
+inbound_streams = 16
+heartbeat_interval_ms = 30000
+
+[s1_u]
+bind_addr = "0.0.0.0"
+port = 2152
+ue_ipv4_cidr = "10.45.0.0/16"
+dns_primary = "8.8.8.8"
+dns_secondary = "1.1.1.1"
+mtu = 1400
+enable_tun = false
+# tun_name = "mme-tun0"
+
+[security]
+# Preferred EPS Encryption Algorithms (TS 33.401): EEA2=AES-128, EEA1=SNOW3G, EEA3=ZUC-128, EEA0=Null
+ciphering_order = ["EEA2", "EEA1", "EEA3", "EEA0"]
+# Preferred EPS Integrity Algorithms (TS 33.401): EIA2=AES-128, EIA1=SNOW3G, EIA3=ZUC-128, EIA0=Null
+integrity_order = ["EIA2", "EIA1", "EIA3", "EIA0"]
+
+[api]
+bind_addr = "127.0.0.1:8080"
+enable_web_ui = true
+
+[pcap]
+enabled = true
+output_dir = "./captures"
+# Available modes: "off" | "headers_only" | "full"
+gtpu_mode = "headers_only"
+
+[subscribers]
+file = "config/subscribers.csv"

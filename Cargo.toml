@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mme-common",
+    "crates/mme-transport",
+    "crates/mme-crypto",
+    "crates/mme-s1ap",
+    "crates/mme-nas",
+    "crates/mme-gtpu",
+    "crates/mme-fault",
+    "crates/mme-core",
+    "crates/mme-pcap",
+    "crates/mme-api",
+    "crates/mme-sim-enb",
+    "crates/mme-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal workspace crates
+mme-common = { path = "crates/mme-common" }
+mme-transport = { path = "crates/mme-transport" }
+mme-crypto = { path = "crates/mme-crypto" }
+mme-s1ap = { path = "crates/mme-s1ap" }
+mme-nas = { path = "crates/mme-nas" }
+mme-gtpu = { path = "crates/mme-gtpu" }
+mme-fault = { path = "crates/mme-fault" }
+mme-core = { path = "crates/mme-core" }
+mme-pcap = { path = "crates/mme-pcap" }
+mme-api = { path = "crates/mme-api" }
+mme-sim-enb = { path = "crates/mme-sim-enb" }
+
+# Shared third-party crates
+aes = "0.8"
+arc-swap = "1"
+async-trait = "0.1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+cmac = "0.7"
+crc32c = "0.6"
+dashmap = "6"
+hex = "0.4"
+hmac = "0.12"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+socket2 = { version = "0.5", features = ["all"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

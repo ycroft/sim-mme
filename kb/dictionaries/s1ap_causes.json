@@ -1,0 +1,109 @@
+{
+  "spec": "3GPP TS 36.413",
+  "release": "Rel-15/16",
+  "section": "9.2.1.3",
+  "description": "S1AP Cause CHOICE and ENUMERATED values with exact APER root vs extension indices",
+  "choice_tags": [
+    {"index": 0, "name": "radioNetwork", "asn1_type": "CauseRadioNetwork"},
+    {"index": 1, "name": "transport", "asn1_type": "CauseTransport"},
+    {"index": 2, "name": "nas", "asn1_type": "CauseNas"},
+    {"index": 3, "name": "protocol", "asn1_type": "CauseProtocol"},
+    {"index": 4, "name": "misc", "asn1_type": "CauseMisc"}
+  ],
+  "CauseRadioNetwork": {
+    "extensible": true,
+    "root": [
+      {"index": 0, "name": "unspecified"},
+      {"index": 1, "name": "tx2relocoverall-expiry"},
+      {"index": 2, "name": "successful-handover"},
+      {"index": 3, "name": "release-due-to-eutran-generated-reason"},
+      {"index": 4, "name": "handover-cancelled"},
+      {"index": 5, "name": "partial-handover"},
+      {"index": 6, "name": "ho-failure-in-target-EPC-eNB-or-target-system"},
+      {"index": 7, "name": "ho-target-not-allowed"},
+      {"index": 8, "name": "tS1relocoverall-expiry"},
+      {"index": 9, "name": "tS1relocprep-expiry"},
+      {"index": 10, "name": "cell-not-available"},
+      {"index": 11, "name": "unknown-targetID"},
+      {"index": 12, "name": "no-radio-resources-available-in-target-cell"},
+      {"index": 13, "name": "unknown-mme-ue-s1ap-id"},
+      {"index": 14, "name": "unknown-enb-ue-s1ap-id"},
+      {"index": 15, "name": "unknown-pair-ue-s1ap-id"},
+      {"index": 16, "name": "handover-desirable-for-radio-reason"},
+      {"index": 17, "name": "time-critical-handover"},
+      {"index": 18, "name": "resource-optimisation-handover"},
+      {"index": 19, "name": "reduce-load-in-serving-cell"},
+      {"index": 20, "name": "user-inactivity"},
+      {"index": 21, "name": "radio-connection-with-ue-lost"},
+      {"index": 22, "name": "load-balancing-tau-required"},
+      {"index": 23, "name": "cs-fallback-triggered"},
+      {"index": 24, "name": "ue-not-available-for-ps-service"},
+      {"index": 25, "name": "radio-resources-not-available"},
+      {"index": 26, "name": "failure-in-radio-interface-procedure"},
+      {"index": 27, "name": "invalid-qos-combination"},
+      {"index": 28, "name": "interrat-redirection"},
+      {"index": 29, "name": "interaction-with-other-procedure"},
+      {"index": 30, "name": "unknown-E-RAB-ID"},
+      {"index": 31, "name": "multiple-E-RAB-ID-instances"},
+      {"index": 32, "name": "encryption-and-or-integrity-protection-algorithms-not-supported"},
+      {"index": 33, "name": "s1-intra-system-handover-triggered"},
+      {"index": 34, "name": "s1-inter-system-handover-triggered"},
+      {"index": 35, "name": "x2-handover-triggered"}
+    ],
+    "extensions": [
+      {"ext_index": 0, "global_index": 36, "name": "redirection-towards-1xRTT"},
+      {"ext_index": 1, "global_index": 37, "name": "not-supported-QCI-value"},
+      {"ext_index": 2, "global_index": 38, "name": "invalid-CSG-Id"},
+      {"ext_index": 3, "global_index": 39, "name": "release-due-to-pre-emption"},
+      {"ext_index": 4, "global_index": 40, "name": "n26-interface-not-available"},
+      {"ext_index": 5, "global_index": 41, "name": "insufficient-ue-capabilities"},
+      {"ext_index": 6, "global_index": 42, "name": "maximum-bearer-pre-emption-rate-exceeded"},
+      {"ext_index": 7, "global_index": 43, "name": "up-integrity-protection-not-possible"}
+    ]
+  },
+  "CauseTransport": {
+    "extensible": true,
+    "root": [
+      {"index": 0, "name": "transport-resource-unavailable"},
+      {"index": 1, "name": "unspecified"}
+    ],
+    "extensions": []
+  },
+  "CauseNas": {
+    "extensible": true,
+    "root": [
+      {"index": 0, "name": "normal-release"},
+      {"index": 1, "name": "authentication-failure"},
+      {"index": 2, "name": "detach"},
+      {"index": 3, "name": "unspecified"}
+    ],
+    "extensions": [
+      {"ext_index": 0, "global_index": 4, "name": "csg-subscription-expiry"}
+    ]
+  },
+  "CauseProtocol": {
+    "extensible": true,
+    "root": [
+      {"index": 0, "name": "transfer-syntax-error"},
+      {"index": 1, "name": "abstract-syntax-error-reject"},
+      {"index": 2, "name": "abstract-syntax-error-ignore-and-notify"},
+      {"index": 3, "name": "message-not-compatible-with-receiver-state"},
+      {"index": 4, "name": "semantic-error"},
+      {"index": 5, "name": "abstract-syntax-error-falsely-constructed-message"},
+      {"index": 6, "name": "unspecified"}
+    ],
+    "extensions": []
+  },
+  "CauseMisc": {
+    "extensible": true,
+    "root": [
+      {"index": 0, "name": "control-processing-overload"},
+      {"index": 1, "name": "not-enough-user-plane-processing-resources"},
+      {"index": 2, "name": "hardware-failure"},
+      {"index": 3, "name": "om-intervention"},
+      {"index": 4, "name": "unspecified"},
+      {"index": 5, "name": "unknown-PLMN"}
+    ],
+    "extensions": []
+  }
+}

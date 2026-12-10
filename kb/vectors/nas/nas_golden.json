@@ -1,0 +1,301 @@
+{
+  "spec": "3GPP TS 24.301 / TS 24.008 / TS 33.401 (Release 15/16) EPS NAS",
+  "verified_by": "Python bit-exact NAS builder + IMSI round-trip + OpenSSL AES-128-CMAC (128-EIA2) MAC-I & Short MAC verification",
+  "vectors": [
+    {
+      "name": "AttachRequest_Plain_IMSI_DCNR",
+      "spec_section": "TS 24.301 8.2.4, 8.3.20, 9.9.3.34, 9.9.3.53",
+      "security_header_type": 0,
+      "protocol_discriminator": "0x7 (EMM)",
+      "message_type": "0x41 (Attach Request)",
+      "hex": "07417108091010103254769807f0f0000000801000050201d011d16f04f000f000",
+      "length_bytes": 33,
+      "fields": [
+        {
+          "offset": 0,
+          "length": 1,
+          "name": "SecHdrType | PD",
+          "hex": "07",
+          "meaning": "Plain NAS (0x0) | EMM (0x7)"
+        },
+        {
+          "offset": 1,
+          "length": 1,
+          "name": "Message Type",
+          "hex": "41",
+          "meaning": "Attach Request (0x41)"
+        },
+        {
+          "offset": 2,
+          "length": 1,
+          "name": "NAS KSI | EPS Attach Type",
+          "hex": "71",
+          "meaning": "NAS KSI=7 (no key available, TSC=0) | EPS Attach Type=1 (EPS attach)"
+        },
+        {
+          "offset": 3,
+          "length": 9,
+          "name": "EPS Mobile Identity (LV)",
+          "hex": "080910101032547698",
+          "meaning": "Len=8, Type=IMSI (odd), IMSI=001010123456789"
+        },
+        {
+          "offset": 12,
+          "length": 8,
+          "name": "UE Network Capability (LV)",
+          "hex": "07f0f00000008010",
+          "meaning": "Len=7, EEA0-3=0xf0, EIA0-3=0xf0, Octet 8 ePCO=1 (0x80), Octet 9 bit 5 DCNR=1 (0x10)"
+        },
+        {
+          "offset": 20,
+          "length": 7,
+          "name": "ESM Message Container (LV-E)",
+          "hex": "00050201d011d1",
+          "meaning": "Len=5, PDN Connectivity Request (PD=2, PTI=1, Msg=0xd0, PDN=IPv4, ReqType=Initial, EIT=1)"
+        },
+        {
+          "offset": 27,
+          "length": 6,
+          "name": "UE Additional Security Capability (TLV, IEI=0x6f)",
+          "hex": "6f04f000f000",
+          "meaning": "IEI=0x6f, Len=4, 5G-EA0..3=0xf0, 5G-IA0..3=0xf0 (EN-DC NR security capability)"
+        }
+      ]
+    },
+    {
+      "name": "AuthenticationRequest",
+      "spec_section": "TS 24.301 8.2.7 (linked to TS 35.207 Test Set 1)",
+      "security_header_type": 0,
+      "protocol_discriminator": "0x7 (EMM)",
+      "message_type": "0x52 (Authentication Request)",
+      "hex": "07520023553cbe9637a89d218ae64dae47bf351055f328b43577b9b94a9ffac354dfafb3",
+      "length_bytes": 36,
+      "fields": [
+        {
+          "offset": 0,
+          "length": 1,
+          "name": "SecHdrType | PD",
+          "hex": "07",
+          "meaning": "Plain NAS (0x0) | EMM (0x7)"
+        },
+        {
+          "offset": 1,
+          "length": 1,
+          "name": "Message Type",
+          "hex": "52",
+          "meaning": "Authentication Request (0x52)"
+        },
+        {
+          "offset": 2,
+          "length": 1,
+          "name": "Spare | NAS KSI",
+          "hex": "00",
+          "meaning": "Spare=0 | TSC=0 (native), eKSI=0"
+        },
+        {
+          "offset": 3,
+          "length": 16,
+          "name": "Authentication Parameter RAND (V)",
+          "hex": "23553cbe9637a89d218ae64dae47bf35",
+          "meaning": "128-bit RAND from TS 35.207 Test Set 1"
+        },
+        {
+          "offset": 19,
+          "length": 17,
+          "name": "Authentication Parameter AUTN (LV)",
+          "hex": "1055f328b43577b9b94a9ffac354dfafb3",
+          "meaning": "Len=16, AUTN = (SQN^AK) || AMF || MAC-A from TS 35.207 Test Set 1"
+        }
+      ]
+    },
+    {
+      "name": "AuthenticationResponse",
+      "spec_section": "TS 24.301 8.2.8 (linked to TS 35.207 Test Set 1)",
+      "security_header_type": 0,
+      "protocol_discriminator": "0x7 (EMM)",
+      "message_type": "0x53 (Authentication Response)",
+      "hex": "075308a54211d5e3ba50bf",
+      "length_bytes": 11,
+      "fields": [
+        {
+          "offset": 0,
+          "length": 1,
+          "name": "SecHdrType | PD",
+          "hex": "07",
+          "meaning": "Plain NAS (0x0) | EMM (0x7)"
+        },
+        {
+          "offset": 1,
+          "length": 1,
+          "name": "Message Type",
+          "hex": "53",
+          "meaning": "Authentication Response (0x53)"
+        },
+        {
+          "offset": 2,
+          "length": 9,
+          "name": "Authentication Response Parameter RES (LV)",
+          "hex": "08a54211d5e3ba50bf",
+          "meaning": "Len=8, RES = f2 output from TS 35.207 Test Set 1"
+        }
+      ]
+    },
+    {
+      "name": "SecurityModeCommand_IntegrityProtected_EIA2",
+      "spec_section": "TS 24.301 8.2.20, 9.3.1, TS 33.401 Annex B.2.3",
+      "security_header_type": 3,
+      "protocol_discriminator": "0x7 (EMM)",
+      "message_type": "0x5d (Security Mode Command)",
+      "hex": "372cbf338a00075d220002f0f06f04f000f000",
+      "length_bytes": 19,
+      "integrity_verification": {
+        "algorithm": "128-EIA2 (AES-128-CMAC)",
+        "k_nas_int": "3d6da7d07a29c8a36527b36eeda82364",
+        "dl_nas_count": "00000000",
+        "bearer": 0,
+        "direction": "1 (Downlink)",
+        "mac_input_sn_plus_plain": "00075d220002f0f06f04f000f000",
+        "mac_i": "2cbf338a"
+      },
+      "fields": [
+        {
+          "offset": 0,
+          "length": 1,
+          "name": "Outer SecHdrType | PD",
+          "hex": "37",
+          "meaning": "SecHdrType=3 (Integrity protected with new EPS security context) | EMM (0x7)"
+        },
+        {
+          "offset": 1,
+          "length": 4,
+          "name": "Message Authentication Code (MAC-I)",
+          "hex": "2cbf338a",
+          "meaning": "Verified 128-EIA2 MAC-I over SN || Plain SMC"
+        },
+        {
+          "offset": 5,
+          "length": 1,
+          "name": "Sequence Number (NAS SN)",
+          "hex": "00",
+          "meaning": "DL NAS SN = 0 (COUNT = 0x00000000)"
+        },
+        {
+          "offset": 6,
+          "length": 2,
+          "name": "Inner Plain Header + MsgType",
+          "hex": "075d",
+          "meaning": "Plain EMM (0x07), Security Mode Command (0x5d)"
+        },
+        {
+          "offset": 8,
+          "length": 1,
+          "name": "Selected NAS Security Algorithms",
+          "hex": "22",
+          "meaning": "Ciphering=010 (128-EEA2), Integrity=010 (128-EIA2)"
+        },
+        {
+          "offset": 9,
+          "length": 1,
+          "name": "Spare | NAS KSI",
+          "hex": "00",
+          "meaning": "Spare=0 | TSC=0, eKSI=0"
+        },
+        {
+          "offset": 10,
+          "length": 3,
+          "name": "Replayed UE Security Capabilities (LV)",
+          "hex": "02f0f0",
+          "meaning": "Len=2, EEA0-3=0xf0, EIA0-3=0xf0"
+        },
+        {
+          "offset": 13,
+          "length": 6,
+          "name": "Replayed UE Additional Security Capability (TLV, IEI=0x6f)",
+          "hex": "6f04f000f000",
+          "meaning": "IEI=0x6f, Len=4, 5G-EA0-3=0xf0, 5G-IA0-3=0xf0"
+        }
+      ]
+    },
+    {
+      "name": "DetachRequest_MO_SwitchOff",
+      "spec_section": "TS 24.301 8.2.11.1",
+      "security_header_type": 0,
+      "protocol_discriminator": "0x7 (EMM)",
+      "message_type": "0x45 (Detach Request)",
+      "hex": "074509080910101032547698",
+      "length_bytes": 12,
+      "fields": [
+        {
+          "offset": 0,
+          "length": 1,
+          "name": "SecHdrType | PD",
+          "hex": "07",
+          "meaning": "Plain NAS (0x0) | EMM (0x7)"
+        },
+        {
+          "offset": 1,
+          "length": 1,
+          "name": "Message Type",
+          "hex": "45",
+          "meaning": "Detach Request (0x45)"
+        },
+        {
+          "offset": 2,
+          "length": 1,
+          "name": "NAS KSI | Detach Type",
+          "hex": "09",
+          "meaning": "KSI=0 | Switch-Off=1 (bit4), Type=001 (EPS detach)"
+        },
+        {
+          "offset": 3,
+          "length": 9,
+          "name": "EPS Mobile Identity (LV)",
+          "hex": "080910101032547698",
+          "meaning": "Len=8, IMSI=001010123456789"
+        }
+      ]
+    },
+    {
+      "name": "ServiceRequest_EIA2_ShortMAC",
+      "spec_section": "TS 24.301 8.2.25, 9.9.3.19, 9.9.3.28, TS 33.401 9.5",
+      "security_header_type": 12,
+      "protocol_discriminator": "0x7 (EMM)",
+      "message_type": "Implicit (SecHdrType = 0xc Service Request)",
+      "hex": "c703f51c",
+      "length_bytes": 4,
+      "integrity_verification": {
+        "algorithm": "128-EIA2 (AES-128-CMAC)",
+        "k_nas_int": "3d6da7d07a29c8a36527b36eeda82364",
+        "ul_nas_count": "00000003",
+        "bearer": 0,
+        "direction": "0 (Uplink)",
+        "mac_input_octets_1_2": "c703",
+        "full_mac_i_32bit": "7b39f51c",
+        "short_mac_16bit_lsb": "f51c"
+      },
+      "fields": [
+        {
+          "offset": 0,
+          "length": 1,
+          "name": "SecHdrType | PD",
+          "hex": "c7",
+          "meaning": "SecHdrType=0xc (Service Request) | EMM (0x7)"
+        },
+        {
+          "offset": 1,
+          "length": 1,
+          "name": "KSI and Sequence Number",
+          "hex": "03",
+          "meaning": "KSI=0 (bits 8-6), Short SN=3 (bits 5-1 -> UL NAS COUNT=0x00000003)"
+        },
+        {
+          "offset": 2,
+          "length": 2,
+          "name": "Short MAC",
+          "hex": "f51c",
+          "meaning": "2 LSB octets of 32-bit EIA2 MAC-I (7b39f51c)"
+        }
+      ]
+    }
+  ]
+}

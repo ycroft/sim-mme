@@ -21,6 +21,7 @@ __pycache__/
 *.pcap
 *.pcapng
 /pcaps/
+/captures/
 /logs/
 
 # Frontend build intermediates

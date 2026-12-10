@@ -1,0 +1,15 @@
+# Local HSS test USIM subscriber profiles (PLMN 001-01)
+# Columns: imsi,auth_algo,k,opc,op,amf,sqn,apn,default_qci,ue_ambr_dl,ue_ambr_ul,allow_endc
+imsi,auth_algo,k,opc,op,amf,sqn,apn,default_qci,ue_ambr_dl,ue_ambr_ul,allow_endc
+# 3GPP TS 35.208 Test Set 1 (Milenage with OPc, 5G NSA EN-DC allowed, 5 Gbps DL / 1 Gbps UL)
+001010000000001,milenage,465b5ce8b199b49faa5f0a2ee238a6bc,cd63cb71954a9f4e48a5994e37a02baf,,8000,32,internet,9,5000000000,1000000000,true
+# 3GPP TS 35.208 Test Set 1 (Milenage with OPc, 4G-only UE with RestrictDCNR)
+001010000000002,milenage,465b5ce8b199b49faa5f0a2ee238a6bc,cd63cb71954a9f4e48a5994e37a02baf,,8000,32,internet,9,150000000,50000000,false
+# 3GPP TS 35.208 Test Set 1 (Milenage with OP instead of OPc, EN-DC allowed)
+001010000000003,milenage,465b5ce8b199b49faa5f0a2ee238a6bc,,cdc202d5123e20f62b6d676ac72cb318,8000,32,internet,9,2000000000,500000000,true
+# Common Open5GS / srsRAN lab USIM (Milenage with OPc, EN-DC allowed)
+001010000000004,milenage,00112233445566778899aabbccddeeff,63bfa50ee6523365ff14c1f45f88737d,,8000,32,internet,9,5000000000,1000000000,true
+# 3GPP TS 34.108 Test USIM (XOR algorithm, EN-DC allowed)
+001010000000005,xor,000102030405060708090a0b0c0d0e0f,,,8000,32,internet,9,1000000000,200000000,true
+# 3GPP TS 34.108 Test USIM (XOR algorithm, EN-DC restricted, IMS APN)
+001010000000006,xor,00112233445566778899aabbccddeeff,,,8000,64,ims,5,100000000,50000000,false

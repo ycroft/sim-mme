@@ -1,0 +1,103 @@
+{
+  "spec": "3GPP TS 35.215 / TS 35.216 / TS 35.218 (UEA2/128-EEA1 & UIA2/128-EIA1)",
+  "verified_by": "Pure-Python SNOW 3G (algebraic S_R & S_Q) verified against official TS 35.218 Test Set 1 (UEA2 & UIA2)",
+  "eea1_uea2_vectors": [
+    {
+      "name": "TS 35.218 UEA2 / 128-EEA1 Official Test Set 1",
+      "inputs": {
+        "key": "2bd6459f82c5b300952c49104881ff48",
+        "count": "72a4f20f",
+        "bearer": 12,
+        "direction": 1,
+        "length_bits": 798,
+        "plaintext": "7ec61272743bf1614726446a6c38ced166f6ca76eb5430044286346cef130f92922b03450d3a9975e5bd2ea0eb55ad8e1b199e3ec4316020e9a1b285e762795359b7bdfd39bef4b2484583d5afe082aee638bf5fd5a606193901a08f4ab41aab9b134880"
+      },
+      "outputs": {
+        "keystream": "f22db45b37e71c5b4eb6f404cd886c159dca27b1f062af46f8e2f5878976e8b833e2b848e798969d85e5961a057983f110f5507671185285d53ced16fd5805007bee12be1c5c52ec78c12e8ac5b1b9d53bf90900df06df633c3c15d5c270de52fb4d09c3",
+        "ciphertext": "8ceba62943dced3a0990b06ea1b0a2c4fb3cedc71b369f42ba64c1eb6665e72aa1c9bb0deaa20fe86058b8baee2c2e7f0becce48b52932a53c9d5f931a3a7c532259af4325e2a65e3084ad5f6a513b7bddc1b65f0aa0d97a053db55a88c4c4f9605e4140"
+      }
+    },
+    {
+      "name": "LTE 128-EEA1 NAS Vector (K_NASenc from TS 35.207 TS1, Bearer=0, DIR=0)",
+      "inputs": {
+        "key": "19d0d29d65c012d95264356451b17f25",
+        "count": "00000001",
+        "bearer": 0,
+        "direction": 0,
+        "length_bits": 160,
+        "plaintext": "075e230000000000000000000000000000000000"
+      },
+      "outputs": {
+        "keystream": "e35bb011ecc3f46c85f0f7f20f1825a2b2414539",
+        "ciphertext": "e4059311ecc3f46c85f0f7f20f1825a2b2414539"
+      }
+    }
+  ],
+  "eia1_uia2_vectors": [
+    {
+      "name": "TS 35.218 UIA2 Official Test Set 1",
+      "inputs": {
+        "key": "2bd6459f82c5b300952c49104881ff48",
+        "count": "38a6f056",
+        "fresh": "b8aefda9",
+        "direction": 0,
+        "length_bits": 88,
+        "message": "3332346263393861373479"
+      },
+      "outputs": {
+        "z_words": [
+          "96182930",
+          "71be03fc",
+          "766a5066",
+          "7d61c5b3",
+          "5f0e8815"
+        ],
+        "mac_i": "ee419e0d"
+      }
+    },
+    {
+      "name": "LTE 128-EIA1 NAS Vector (K_NASint from TS 35.207 TS1, Bearer=0 -> FRESH=0x00000000, DIR=1)",
+      "inputs": {
+        "key": "8a882867a02f0cac58a00ae499b83f86",
+        "count": "00000000",
+        "bearer": 0,
+        "fresh": "00000000",
+        "direction": 1,
+        "length_bits": 64,
+        "message": "00075d020002f0f0"
+      },
+      "outputs": {
+        "z_words": [
+          "7cbbba5f",
+          "d84fb598",
+          "da9faaf2",
+          "48205394",
+          "a1298d77"
+        ],
+        "mac_i": "03ae99f4"
+      }
+    },
+    {
+      "name": "LTE 128-EIA1 SRB1 Vector (Bearer=1 -> FRESH=0x08000000, DIR=0)",
+      "inputs": {
+        "key": "2bd6459f82c5b300952c49104881ff48",
+        "count": "00000005",
+        "bearer": 1,
+        "fresh": "08000000",
+        "direction": 0,
+        "length_bits": 96,
+        "message": "28000102030405060708090a"
+      },
+      "outputs": {
+        "z_words": [
+          "f4cea29a",
+          "8fde60d8",
+          "7135c8cf",
+          "fe98ef23",
+          "e5f8d879"
+        ],
+        "mac_i": "dc3e5082"
+      }
+    }
+  ]
+}

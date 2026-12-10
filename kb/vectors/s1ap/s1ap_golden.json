@@ -1,0 +1,123 @@
+{
+  "spec": "3GPP TS 36.413 (Release 15/16) S1AP over ITU-T X.691 APER",
+  "sctp_port": 36412,
+  "sctp_ppid": 18,
+  "verified_by": "Python ITU-T X.691 APER bit-packer + round-trip APER decoder + length/alignment assertions",
+  "vectors": [
+    {
+      "name": "S1SetupRequest",
+      "spec_section": "TS 36.413 9.1.8.4",
+      "pdu_type": "InitiatingMessage (0)",
+      "procedure_code": 17,
+      "criticality": "reject (0)",
+      "hex": "0011002d000004003b00080000f11000001020003c400a0380654e422d30313032004000070000004000f1100089400140",
+      "length_bytes": 49,
+      "aper_walkthrough": [
+        "Outer S1AP-PDU: choice_ext=0(1b) + choice=00(2b, Initiating) + pad(5b) -> 0x00; procCode=17 -> 0x11; criticality=00(reject)+pad(6b) -> 0x00; openTypeLen=0x2d",
+        "S1SetupRequest SEQUENCE: ext=0(1b) + pad(7b) -> 0x00; protocolIEs count=4 -> 0x0004",
+        "IE 1 (id=59 Global-ENB-ID, crit=reject, len=8): 0000f11000001020 [ext=0,opt=0,pad6 -> 0x00; PLMN=00f110; choice_ext=0,choice=0(macro),pad6 -> 0x00; macroENB-ID 20b=0x00102 -> 001020]",
+        "IE 2 (id=60 eNBname, crit=ignore, len=10): 0380654e422d30313032 [size_ext=0(1b) + (len-1)=7(8b) + pad(7b) -> 0380; ASCII 'eNB-0102']",
+        "IE 3 (id=64 SupportedTAs, crit=reject, len=7): 0000004000f110 [count-1=0(8b)->0x00; item ext=0,opt=0,TAC=0001(16b unaligned),bplmn_cnt-1=0(3b),pad(3b) -> 000040; PLMN=00f110]",
+        "IE 4 (id=137 DefaultPagingDRX, crit=ignore, len=1): 40 [ext=0(1b) + v128=10(2b) + pad(5b) -> 0x40]"
+      ]
+    },
+    {
+      "name": "S1SetupResponse",
+      "spec_section": "TS 36.413 9.1.8.5",
+      "pdu_type": "SuccessfulOutcome (1)",
+      "procedure_code": 17,
+      "criticality": "reject (0)",
+      "hex": "20110025000003003d400a03804d4d452d53494d310069000b000000f11000000001000100574001ff",
+      "length_bytes": 41,
+      "aper_walkthrough": [
+        "Outer S1AP-PDU: choice_ext=0(1b) + choice=01(2b, SuccessfulOutcome) + pad(5b) -> 0x20; procCode=17 -> 0x11; criticality=00(reject)+pad(6b) -> 0x00; openTypeLen=0x25",
+        "S1SetupResponse SEQUENCE: ext=0(1b) + pad(7b) -> 0x00; protocolIEs count=3 -> 0x0003",
+        "IE 1 (id=61 MMEname, crit=ignore, len=10): 03804d4d452d53494d31 [size_ext=0 + (8-1)=7 + pad7 -> 0380; ASCII 'MME-SIM1']",
+        "IE 2 (id=105 ServedGUMMEIs, crit=reject, len=11): 000000f110000000010001 [cnt-1=0(3b)+ext=0+opt=0+plmn_cnt-1=0(5b)+pad6 -> 0000; PLMN=00f110; grp_cnt-1=0(16b)->0000; GroupID=0001; mmec_cnt-1=0(8b)->00; MMEC=01]",
+        "IE 3 (id=87 RelativeMMECapacity, crit=ignore, len=1): ff [INTEGER(0..255)=255]"
+      ]
+    },
+    {
+      "name": "DownlinkNASTransport_AuthRequest",
+      "spec_section": "TS 36.413 9.1.7.2",
+      "pdu_type": "InitiatingMessage (0)",
+      "procedure_code": 11,
+      "criticality": "ignore (1)",
+      "hex": "000b4038000003000000020001000800020002001a00252407520023553cbe9637a89d218ae64dae47bf351055f328b43577b9b94a9ffac354dfafb3",
+      "length_bytes": 60,
+      "aper_walkthrough": [
+        "Outer S1AP-PDU: 0x00 (Initiating) + 0x0b (ProcCode=11) + 0x40 (ignore) + openTypeLen=0x38",
+        "DownlinkNASTransport SEQUENCE: 0x00 (ext=0) + 0x0003 (3 IEs)",
+        "IE 1 (id=0 MME-UE-S1AP-ID, crit=reject, len=2): 0001 [len-1=0(2b)+pad6 -> 0x00; value=1 -> 0x01]",
+        "IE 2 (id=8 eNB-UE-S1AP-ID, crit=reject, len=2): 0002 [len-1=0(2b)+pad6 -> 0x00; value=2 -> 0x02]",
+        "IE 3 (id=26 NAS-PDU, crit=reject, len=37): 2407520023553cbe9637a89d218ae64dae47bf351055f328b43577b9b94a9ffac354dfafb3 [OCTET STRING len=36 (0x24) + TS 24.301 Authentication Request]"
+      ]
+    },
+    {
+      "name": "UplinkNASTransport_AuthResponse",
+      "spec_section": "TS 36.413 9.1.7.3",
+      "pdu_type": "InitiatingMessage (0)",
+      "procedure_code": 13,
+      "criticality": "ignore (1)",
+      "hex": "000d4035000005000000020001000800020002001a000c0b075308a54211d5e3ba50bf006440080000f11000102010004340060000f1100001",
+      "length_bytes": 57,
+      "aper_walkthrough": [
+        "Outer S1AP-PDU: 0x00 (Initiating) + 0x0d (ProcCode=13) + 0x40 (ignore) + openTypeLen=0x35",
+        "UplinkNASTransport SEQUENCE: 0x00 (ext=0) + 0x0005 (5 IEs)",
+        "IE 1 (id=0 MME-UE-S1AP-ID, crit=reject, len=2): 0001 [=1]",
+        "IE 2 (id=8 eNB-UE-S1AP-ID, crit=reject, len=2): 0002 [=2]",
+        "IE 3 (id=26 NAS-PDU, crit=reject, len=12): 0b075308a54211d5e3ba50bf [len=11 + TS 24.301 Authentication Response]",
+        "IE 4 (id=100 EUTRAN-CGI, crit=ignore, len=8): 0000f11000102010 [ext=0,opt=0,pad6->00; PLMN=00f110; CellID 28b=0x0010201 -> 00102010]",
+        "IE 5 (id=67 TAI, crit=ignore, len=6): 0000f1100001 [ext=0,opt=0,pad6->00; PLMN=00f110; TAC=0001]"
+      ]
+    },
+    {
+      "name": "UEContextReleaseCommand_NasDetach",
+      "spec_section": "TS 36.413 9.1.4.6",
+      "pdu_type": "InitiatingMessage (0)",
+      "procedure_code": 23,
+      "criticality": "reject (0)",
+      "hex": "0017001000000200630004000100020002400124",
+      "length_bytes": 20,
+      "aper_walkthrough": [
+        "Outer S1AP-PDU: 0x00 (Initiating) + 0x17 (ProcCode=23) + 0x00 (reject) + openTypeLen=0x10",
+        "UEContextReleaseCommand SEQUENCE: 0x00 (ext=0) + 0x0002 (2 IEs)",
+        "IE 1 (id=99 UE-S1AP-IDs, crit=reject, len=4): 00010002 [choice_ext=0,choice=0(pair),seq_ext=0,opt=0,mme_len-1=00,pad2->00; mme_id=01; enb_len-1=00,pad6->00; enb_id=02]",
+        "IE 2 (id=2 Cause, crit=ignore, len=1): 24 [choice_ext=0(1b) + nas=010(3b) + enum_ext=0(1b) + detach=10(2b) + pad(1b) -> 0x24]"
+      ]
+    },
+    {
+      "name": "Paging_STMSI_PS",
+      "spec_section": "TS 36.413 9.1.6",
+      "pdu_type": "InitiatingMessage (0)",
+      "procedure_code": 10,
+      "criticality": "ignore (1)",
+      "hex": "000a4027000004005040024540002b40060010c0000001006d400100002e400b00002f40060000f1100001",
+      "length_bytes": 43,
+      "aper_walkthrough": [
+        "Outer S1AP-PDU: 0x00 (Initiating) + 0x0a (ProcCode=10) + 0x40 (ignore) + openTypeLen=0x27",
+        "Paging SEQUENCE: 0x00 (ext=0) + 0x0004 (4 IEs)",
+        "IE 1 (id=80 UEIdentityIndexValue, crit=ignore, len=2): 4540 [BIT STRING(SIZE 10) = IMSI mod 1024 = 277 + 6 pad bits]",
+        "IE 2 (id=43 UEPagingID, crit=ignore, len=6): 0010c0000001 [choice_ext=0,choice=0(s-TMSI),seq_ext=0,opt=0,MMEC=0x01(8b unaligned),pad4 -> 0010; M-TMSI=c0000001]",
+        "IE 3 (id=109 CNDomain, crit=ignore, len=1): 00 [non-extensible ENUMERATED ps=0(1b) + pad7 -> 0x00]",
+        "IE 4 (id=46 TAIList, crit=ignore, len=11): 00002f40060000f1100001 [count-1=0(8b)->00; SingleContainer id=47(002f),crit=ignore(40),len=06,TAIItem=0000f1100001 (TAIItem(ext=0,opt=0) + TAI(ext=0,opt=0) + 4b pad -> 0x00, PLMN=00f110, TAC=0001)]"
+      ]
+    },
+    {
+      "name": "E-RABModificationIndication_ENDC_Option3x",
+      "spec_section": "TS 36.413 9.1.3.8, TS 37.340 10.2.2",
+      "pdu_type": "InitiatingMessage (0)",
+      "procedure_code": 50,
+      "criticality": "reject (0)",
+      "hex": "0032002200000300000002000100080002000200c7000f0000c8000a0a1f0a0a003256789abc",
+      "length_bytes": 38,
+      "aper_walkthrough": [
+        "Outer S1AP-PDU: 0x00 (Initiating) + 0x32 (ProcCode=50) + 0x00 (reject) + openTypeLen=0x22",
+        "E-RABModificationIndication SEQUENCE: 0x00 (ext=0) + 0x0003 (3 IEs)",
+        "IE 1 (id=0 MME-UE-S1AP-ID, crit=reject, len=2): 0001 [=1]",
+        "IE 2 (id=8 eNB-UE-S1AP-ID, crit=reject, len=2): 0002 [=2]",
+        "IE 3 (id=199 E-RABToBeModifiedListBearerModInd, crit=reject, len=15): 0000c8000a0a1f0a0a003256789abc [count-1=0(8b)->00; SingleContainer id=200(00c8),crit=reject(00),len=10(0a); Item: ext=0,opt=0,erab_ext=0,E-RAB-ID=5(0101),tla_ext=0 -> 0x0a; tla_bits-1=31(8b) -> 0x1f; SgNB IPv4=10.10.0.50 (0a0a0032); SgNB DL TEID=0x56789abc]"
+      ]
+    }
+  ]
+}

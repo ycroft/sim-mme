@@ -1,0 +1,14 @@
+[package]
+name = "mme-common"
+description = "Shared 3GPP identifiers, configuration schemas, subscriber store, and common errors for mme-simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }

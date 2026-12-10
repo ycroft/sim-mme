@@ -1,0 +1,99 @@
+{
+  "spec": "3GPP TS 35.206 / TS 35.207 (Release 15/16)",
+  "algorithm": "MILENAGE (AES-128, r1=64, r2=0, r3=32, r4=64, r5=96, c1=0, c2=1, c3=2, c4=4, c5=8)",
+  "verified_by": "Pure-Python AES-128 + OpenSSL AES-128 cross-check",
+  "vectors": [
+    {
+      "name": "TS 35.207 Test Set 1",
+      "inputs": {
+        "k": "465b5ce8b199b49faa5f0a2ee238a6bc",
+        "op": "cdc202d5123e20f62b6d676ac72cb318",
+        "rand": "23553cbe9637a89d218ae64dae47bf35",
+        "sqn": "ff9bb4d0b607",
+        "amf": "b9b9"
+      },
+      "outputs": {
+        "opc": "cd63cb71954a9f4e48a5994e37a02baf",
+        "f1_mac_a": "4a9ffac354dfafb3",
+        "f1_star_mac_s": "01cfaf9ec4e871e9",
+        "f2_res": "a54211d5e3ba50bf",
+        "f3_ck": "b40ba9a3c58b2a05bbf0d987b21bf8cb",
+        "f4_ik": "f769bcd751044604127672711c6d3441",
+        "f5_ak": "aa689c648370",
+        "f5_star_ak_star": "451e8beca43b",
+        "sqn_xor_ak": "55f328b43577",
+        "autn": "55f328b43577b9b94a9ffac354dfafb3",
+        "auts": "ba853f3c123c01cfaf9ec4e871e9"
+      }
+    },
+    {
+      "name": "TS 35.207 Test Set 2",
+      "inputs": {
+        "k": "0396eb317b6d1c36f19c1c84cd6ffd16",
+        "op": "ff53bade17df5d4e793073ce9d7579fa",
+        "rand": "c00d603103dcee52c4478119494202e8",
+        "sqn": "fd8eef40df7d",
+        "amf": "af17"
+      },
+      "outputs": {
+        "opc": "53c15671c60a4b731c55b4a441c0bde2",
+        "f1_mac_a": "5df5b31807e258b0",
+        "f1_star_mac_s": "a8c016e51ef4a343",
+        "f2_res": "d3a628ed988620f0",
+        "f3_ck": "58c433ff7a7082acd424220f2b67c556",
+        "f4_ik": "21a8c1f929702adb3e738488b9f5c5da",
+        "f5_ak": "c47783995f72",
+        "f5_star_ak_star": "30f1197061c1",
+        "sqn_xor_ak": "39f96cd9800f",
+        "autn": "39f96cd9800faf175df5b31807e258b0",
+        "auts": "cd7ff630bebca8c016e51ef4a343"
+      }
+    },
+    {
+      "name": "TS 35.207 Test Set 3",
+      "inputs": {
+        "k": "fec86ba6eb707ed08905757b1bb44b8f",
+        "op": "dbc59adcb6f9a0ef735477b7fadf8374",
+        "rand": "9f7c8d021accf4db213ccff0c7f71a6a",
+        "sqn": "9d0277595ffc",
+        "amf": "725c"
+      },
+      "outputs": {
+        "opc": "1006020f0a478bf6b699f15c062e42b3",
+        "f1_mac_a": "9cabc3e99baf7281",
+        "f1_star_mac_s": "95814ba2b3044324",
+        "f2_res": "8011c48c0c214ed2",
+        "f3_ck": "5dbdbb2954e8f3cde665b046179a5098",
+        "f4_ik": "59a92d3b476a0443487055cf88b2307b",
+        "f5_ak": "33484dc2136b",
+        "f5_star_ak_star": "deacdd848cc6",
+        "sqn_xor_ak": "ae4a3a9b4c97",
+        "autn": "ae4a3a9b4c97725c9cabc3e99baf7281",
+        "auts": "43aeaaddd33a95814ba2b3044324"
+      }
+    },
+    {
+      "name": "TS 35.208 Test Set 4",
+      "inputs": {
+        "k": "9e5944aea94b81165c82fbf9f32db751",
+        "op": "223014c5806694c007ca1eeef57f004f",
+        "rand": "ce83dbc54ac0274a157c17f80d017bd6",
+        "sqn": "0b604a81eca8",
+        "amf": "9e09"
+      },
+      "outputs": {
+        "opc": "a64a507ae1a2a98bb88eb4210135dc87",
+        "f1_mac_a": "74a58220cba84c49",
+        "f1_star_mac_s": "ac2cc74a96871837",
+        "f2_res": "f365cd683cd92e96",
+        "f3_ck": "e203edb3971574f5a94b0d61b816345d",
+        "f4_ik": "0c4524adeac041c4dd830d20854fc46b",
+        "f5_ak": "f0b9c08ad02e",
+        "f5_star_ak_star": "6085a86c6f63",
+        "sqn_xor_ak": "fbd98a0b3c86",
+        "autn": "fbd98a0b3c869e0974a58220cba84c49",
+        "auts": "6be5e2ed83cbac2cc74a96871837"
+      }
+    }
+  ]
+}

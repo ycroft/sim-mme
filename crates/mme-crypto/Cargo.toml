@@ -1,0 +1,15 @@
+[package]
+name = "mme-crypto"
+description = "3GPP LTE/5G-NSA AKA (Milenage/XOR), KDF, and EEA0-3 / EIA0-3 security algorithms for mme-simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes = { workspace = true }
+cmac = { workspace = true }
+hmac = { workspace = true }
+mme-common = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
