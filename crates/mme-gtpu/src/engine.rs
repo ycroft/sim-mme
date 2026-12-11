@@ -332,6 +332,14 @@ impl UserPlaneInner {
             mirror(src_addr, dst_addr, raw_gtpu, is_control);
         }
     }
+
+    /// Removes `flow_id` from the active flow table only if the entry still points to the
+    /// exact same [`FlowRuntime`] instance, preventing an exiting worker from removing a
+    /// newly started flow that reused `flow_id`.
+    fn remove_flow_if_same(&self, flow_id: u32, flow: &Arc<FlowRuntime>) {
+        self.flows
+            .remove_if(&flow_id, |_, current| Arc::ptr_eq(current, flow));
+    }
 }
 
 #[inline]
@@ -758,17 +766,40 @@ impl GtpuUserPlane {
         self.inner.flows.get(&flow_id).map(|f| **f.rate_mode.load())
     }
 
-    /// Stops a running traffic flow and returns its latest [`FlowStatsSnapshot`].
+    /// Stops a running traffic flow, removes it from the active flow table, and returns its final [`FlowStatsSnapshot`].
     pub fn stop_flow(&self, flow_id: u32) -> Result<FlowStatsSnapshot, GtpuError> {
-        let flow = self
+        let (_, flow) = self
             .inner
             .flows
-            .get(&flow_id)
-            .map(|r| Arc::clone(r.value()))
+            .remove(&flow_id)
             .ok_or(GtpuError::FlowNotFound { flow_id })?;
 
         flow.signal_stop();
         Ok(flow.snapshot())
+    }
+
+    /// Stops and removes all active traffic flows targeting `ul_teid`, returning how many flows were stopped.
+    pub fn stop_flows_for_teid(&self, ul_teid: Teid) -> usize {
+        let matching_ids: Vec<u32> = self
+            .inner
+            .flows
+            .iter()
+            .filter(|entry| entry.value().config.target_ul_teid == ul_teid)
+            .map(|entry| *entry.key())
+            .collect();
+
+        let mut stopped = 0usize;
+        for flow_id in matching_ids {
+            if let Some((_, flow)) = self
+                .inner
+                .flows
+                .remove_if(&flow_id, |_, f| f.config.target_ul_teid == ul_teid)
+            {
+                flow.signal_stop();
+                stopped += 1;
+            }
+        }
+        stopped
     }
 
     /// Returns a point-in-time [`FlowStatsSnapshot`] for `flow_id`, if it exists.
@@ -776,9 +807,14 @@ impl GtpuUserPlane {
         self.inner.flows.get(&flow_id).map(|f| f.snapshot())
     }
 
-    /// Lists point-in-time statistics snapshots for all registered flows.
+    /// Lists point-in-time statistics snapshots for all currently running flows.
     pub fn list_flows(&self) -> Vec<FlowStatsSnapshot> {
-        self.inner.flows.iter().map(|f| f.snapshot()).collect()
+        self.inner
+            .flows
+            .iter()
+            .filter(|f| f.running.load(Ordering::Acquire))
+            .map(|f| f.snapshot())
+            .collect()
     }
 
     /// Atomically updates the downlink `(peer_dl_addr, peer_dl_teid)` for `ul_teid`
@@ -865,6 +901,7 @@ impl GtpuUserPlane {
         if let Some(handle) = rx_task {
             let _ = handle.await;
         }
+        self.inner.flows.clear();
     }
 }
 
@@ -1426,6 +1463,7 @@ fn run_flow_tx_worker_blocking(
     let initial_tunnel = flow.tunnel_slot.load_full();
     let Ok(mut builder) = FlowPacketBuilder::new(cfg, &initial_tunnel) else {
         flow.signal_stop();
+        inner.remove_flow_if_same(cfg.flow_id, &flow);
         return;
     };
 
@@ -1557,6 +1595,7 @@ fn run_flow_tx_worker_blocking(
     }
 
     flow.signal_stop();
+    inner.remove_flow_if_same(cfg.flow_id, &flow);
 }
 
 /// Cooperative async Tokio TX loop for single-worker low-rate flows (`< 50 Mbps`).
@@ -1579,6 +1618,7 @@ async fn run_flow_tx_loop_async(
     let initial_tunnel = flow.tunnel_slot.load_full();
     let Ok(mut builder) = FlowPacketBuilder::new(cfg, &initial_tunnel) else {
         flow.signal_stop();
+        inner.remove_flow_if_same(cfg.flow_id, &flow);
         return;
     };
 
@@ -1595,7 +1635,6 @@ async fn run_flow_tx_loop_async(
 
     let mut cached_tunnel_gen = initial_tunnel.active_generation;
     let mut ip_id: u16 = 1;
-    let mut batch_counter: u64 = 0;
 
     loop {
         if *stop_rx.borrow() || *shutdown_rx.borrow() || !flow.running.load(Ordering::Relaxed) {
@@ -1606,10 +1645,9 @@ async fn run_flow_tx_loop_async(
                 break;
             }
         }
-        if (batch_counter & 0x0F) == 0
-            && !inner
-                .tunnels
-                .contains_ul_teid(cfg.target_ul_teid.value())
+        if !inner
+            .tunnels
+            .contains_ul_teid(cfg.target_ul_teid.value())
         {
             debug!(
                 flow_id = cfg.flow_id,
@@ -1617,7 +1655,6 @@ async fn run_flow_tx_loop_async(
             );
             break;
         }
-        batch_counter = batch_counter.wrapping_add(1);
 
         let current_rate_gen = flow.rate_generation.load(Ordering::Acquire);
         if current_rate_gen != cached_rate_gen {
@@ -1707,6 +1744,7 @@ async fn run_flow_tx_loop_async(
 
     drop(timer_guard);
     flow.signal_stop();
+    inner.remove_flow_if_same(cfg.flow_id, &flow);
 }
 
 #[cfg(test)]
@@ -1919,7 +1957,10 @@ mod tests {
         let final_stats = up.stop_flow(flow_id).expect("stop flow");
         assert_eq!(final_stats.tunnel_switches, 1);
         assert!(final_stats.rx_packets >= 35);
-        assert_eq!(up.list_flows().len(), 1);
+        assert!(
+            up.list_flows().is_empty(),
+            "stopped flow must be removed from list_flows()"
+        );
 
         // 8. Clean shutdown.
         up.shutdown().await;
@@ -2088,8 +2129,19 @@ mod tests {
         };
         up.start_flow(burst_cfg).expect("start burst flow");
         tokio::time::sleep(Duration::from_millis(120)).await;
-        let stats = up.flow_stats(3).expect("burst stats");
-        assert!(stats.tx_packets > 0);
+        assert!(
+            up.list_flows().is_empty(),
+            "expired duration_ms flow must auto-remove itself from list_flows()"
+        );
+        assert!(up.flow_stats(3).is_none());
+        let tunnel_snap = up
+            .tunnels()
+            .lookup_by_ul_teid(ul_teid.value())
+            .expect("tunnel still present");
+        assert!(
+            tunnel_snap.counters.dl_packets.load(Ordering::Relaxed) > 1,
+            "burst flow must have transmitted packets before auto-stopping"
+        );
 
         up.shutdown().await;
     }
@@ -2646,6 +2698,115 @@ mod tests {
         let stats = up.stop_flow(flow_id).expect("stop flow");
         assert_eq!(stats.tunnel_switches, 1);
         assert!(stats.tx_packets >= 80);
+        assert!(up.list_flows().is_empty());
+
+        up.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn flow_cleanup_on_stop_teid_stop_and_tunnel_removal_churn() {
+        let up = GtpuUserPlane::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind GtpuUserPlane");
+
+        let peer = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind peer");
+        let peer_addr = peer.local_addr().expect("peer addr");
+
+        let ul_teid_1 = up.tunnels().allocate_teid();
+        let ul_teid_2 = up.tunnels().allocate_teid();
+        up.tunnels()
+            .create_tunnel(TunnelEntry::new(
+                ul_teid_1,
+                peer_addr,
+                Teid(0xAA00_0001),
+                IpAddr::V4(Ipv4Addr::new(10, 45, 2, 1)),
+                Imsi::new("001010000000901").expect("valid imsi"),
+                Ebi::DEFAULT,
+                Qci::DEFAULT_INTERNET,
+                UserPlaneMode::BuiltinGenerator,
+            ))
+            .expect("create tunnel 1");
+        up.tunnels()
+            .create_tunnel(TunnelEntry::new(
+                ul_teid_2,
+                peer_addr,
+                Teid(0xAA00_0002),
+                IpAddr::V4(Ipv4Addr::new(10, 45, 2, 2)),
+                Imsi::new("001010000000902").expect("valid imsi"),
+                Ebi::DEFAULT,
+                Qci::DEFAULT_INTERNET,
+                UserPlaneMode::BuiltinGenerator,
+            ))
+            .expect("create tunnel 2");
+
+        let make_cfg = |flow_id: u32, teid: Teid, bps: u64| TrafficFlowConfig {
+            flow_id,
+            target_ul_teid: teid,
+            protocol: TrafficProtocol::Udp,
+            payload_size: 128,
+            rate_mode: RateMode::Cbr { bps },
+            duration_ms: None,
+            src_ip: Ipv4Addr::new(10, 200, 0, 1),
+            src_port: 5201,
+            dst_port: 5202,
+            echo_loopback: false,
+        };
+
+        // 1. Repeated start/stop churn (both async and dedicated high-rate flows, including reused flow_id)
+        for iter in 0..5u32 {
+            let fid = 100 + (iter % 2);
+            let bps = if iter % 2 == 0 { 500_000 } else { 60_000_000 };
+            up.start_flow(make_cfg(fid, ul_teid_1, bps))
+                .expect("start churn flow");
+            assert_eq!(up.list_flows().len(), 1);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let snap = up.stop_flow(fid).expect("stop churn flow");
+            assert_eq!(snap.flow_id, fid);
+            assert!(
+                up.list_flows().is_empty(),
+                "list_flows() must be empty immediately after stop_flow (iter={iter})"
+            );
+            assert!(matches!(
+                up.stop_flow(fid),
+                Err(GtpuError::FlowNotFound { flow_id }) if flow_id == fid
+            ));
+        }
+
+        // 2. stop_flows_for_teid stops all flows targeting ul_teid_1 while keeping ul_teid_2 intact
+        up.start_flow(make_cfg(201, ul_teid_1, 400_000))
+            .expect("start async flow on teid 1");
+        up.start_flow(make_cfg(202, ul_teid_1, 60_000_000))
+            .expect("start blocking flow on teid 1");
+        up.start_flow(make_cfg(203, ul_teid_2, 400_000))
+            .expect("start async flow on teid 2");
+        assert_eq!(up.list_flows().len(), 3);
+
+        let stopped = up.stop_flows_for_teid(ul_teid_1);
+        assert_eq!(stopped, 2);
+        let remaining = up.list_flows();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].flow_id, 203);
+        assert_eq!(up.stop_flows_for_teid(ul_teid_1), 0);
+
+        // 3. Direct tunnel removal triggers auto-exit & self-removal for BOTH async and dedicated-thread workers
+        up.start_flow(make_cfg(204, ul_teid_2, 60_000_000))
+            .expect("start blocking flow on teid 2");
+        assert_eq!(up.list_flows().len(), 2);
+
+        up.tunnels()
+            .remove_tunnel(ul_teid_2)
+            .expect("remove tunnel 2");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !up.list_flows().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            up.list_flows().is_empty(),
+            "all flows must auto-exit and remove themselves once their target tunnel is removed"
+        );
 
         up.shutdown().await;
     }

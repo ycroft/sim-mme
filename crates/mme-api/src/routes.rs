@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
@@ -26,7 +25,7 @@ use mme_s1ap::{Cause, CauseNas, CauseRadioNetwork, OverloadAction, UeAggregateMa
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{ApiError, ApiResponse, ApiResult};
+use crate::error::{ApiError, ApiJson, ApiResponse, ApiResult, OptionalApiJson};
 use crate::metrics::metrics_handler;
 use crate::ws::ws_events_handler;
 
@@ -197,7 +196,7 @@ pub struct UpdateSecurityRequest {
 
 async fn patch_security_config(
     State(state): State<AppState>,
-    Json(req): Json<UpdateSecurityRequest>,
+    ApiJson(req): ApiJson<UpdateSecurityRequest>,
 ) -> ApiResult<Json<ApiResponse<SecurityConfig>>> {
     state
         .engine
@@ -284,7 +283,7 @@ const fn default_true() -> bool {
 async fn upsert_subscriber(
     State(state): State<AppState>,
     Path(imsi_path): Path<String>,
-    Json(req): Json<SubscriberUpsertRequest>,
+    ApiJson(req): ApiJson<SubscriberUpsertRequest>,
 ) -> ApiResult<Json<ApiResponse<SubscriberRecord>>> {
     let path_imsi = Imsi::new(&imsi_path)?;
     if let Some(ref body_imsi) = req.imsi {
@@ -382,9 +381,9 @@ struct DisconnectEnbResponse {
 async fn disconnect_enb(
     State(state): State<AppState>,
     Path(enb_id): Path<String>,
-    body: Bytes,
+    OptionalApiJson(req): OptionalApiJson<DisconnectEnbRequest>,
 ) -> ApiResult<Json<ApiResponse<DisconnectEnbResponse>>> {
-    let req: DisconnectEnbRequest = parse_optional_json(&body)?;
+    let req = req.unwrap_or_default();
     let abort = match req.abort {
         Some(v) => v,
         None => match req
@@ -463,7 +462,7 @@ fn parse_overload_action(raw: &str) -> ApiResult<OverloadAction> {
 async fn trigger_enb_overload(
     State(state): State<AppState>,
     Path(enb_id): Path<String>,
-    Json(req): Json<OverloadEnbRequest>,
+    ApiJson(req): ApiJson<OverloadEnbRequest>,
 ) -> ApiResult<Json<ApiResponse<OverloadEnbResponse>>> {
     if req.active {
         let action = match req.overload_action.as_deref() {
@@ -535,10 +534,10 @@ pub struct DetachUeRequest {
 async fn trigger_ue_detach(
     State(state): State<AppState>,
     Path(imsi_path): Path<String>,
-    body: Bytes,
+    OptionalApiJson(req): OptionalApiJson<DetachUeRequest>,
 ) -> ApiResult<Json<ApiResponse<UeActionResponse>>> {
     let imsi = Imsi::new(&imsi_path)?;
-    let req: DetachUeRequest = parse_optional_json(&body)?;
+    let req = req.unwrap_or_default();
     state
         .engine
         .trigger_mt_detach(&imsi, req.cause.map(EmmCause))
@@ -560,10 +559,10 @@ pub struct ReleaseContextRequest {
 async fn trigger_ue_release_context(
     State(state): State<AppState>,
     Path(imsi_path): Path<String>,
-    body: Bytes,
+    OptionalApiJson(req): OptionalApiJson<ReleaseContextRequest>,
 ) -> ApiResult<Json<ApiResponse<UeActionResponse>>> {
     let imsi = Imsi::new(&imsi_path)?;
-    let req: ReleaseContextRequest = parse_optional_json(&body)?;
+    let req = req.unwrap_or_default();
     let cause = req
         .cause
         .unwrap_or(Cause::RadioNetwork(CauseRadioNetwork::UserInactivity));
@@ -605,7 +604,7 @@ pub struct DedicatedBearerResponse {
 async fn create_dedicated_bearer(
     State(state): State<AppState>,
     Path(imsi_path): Path<String>,
-    Json(req): Json<CreateDedicatedBearerRequest>,
+    ApiJson(req): ApiJson<CreateDedicatedBearerRequest>,
 ) -> ApiResult<Json<ApiResponse<DedicatedBearerResponse>>> {
     let imsi = Imsi::new(&imsi_path)?;
     let qci = Qci::new(req.qci)?;
@@ -648,7 +647,7 @@ struct BearerActionResponse {
 async fn modify_ue_bearer(
     State(state): State<AppState>,
     Path((imsi_path, ebi_val)): Path<(String, u8)>,
-    Json(req): Json<ModifyBearerRequest>,
+    ApiJson(req): ApiJson<ModifyBearerRequest>,
 ) -> ApiResult<Json<ApiResponse<BearerActionResponse>>> {
     let imsi = Imsi::new(&imsi_path)?;
     let ebi = Ebi::new(ebi_val)?;
@@ -675,11 +674,11 @@ struct ReleaseBearerRequest {
 async fn release_ue_bearer(
     State(state): State<AppState>,
     Path((imsi_path, ebi_val)): Path<(String, u8)>,
-    body: Bytes,
+    OptionalApiJson(req): OptionalApiJson<ReleaseBearerRequest>,
 ) -> ApiResult<Json<ApiResponse<BearerActionResponse>>> {
     let imsi = Imsi::new(&imsi_path)?;
     let ebi = Ebi::new(ebi_val)?;
-    let req: ReleaseBearerRequest = parse_optional_json(&body)?;
+    let req = req.unwrap_or_default();
     let cause = req.cause.unwrap_or(Cause::Nas(CauseNas::NormalRelease));
     state
         .engine
@@ -721,7 +720,7 @@ fn build_ue_ambr(dl: u64, ul: u64) -> UeAggregateMaximumBitrate {
 async fn trigger_ue_modify_context(
     State(state): State<AppState>,
     Path(imsi_path): Path<String>,
-    Json(req): Json<ModifyUeContextRequest>,
+    ApiJson(req): ApiJson<ModifyUeContextRequest>,
 ) -> ApiResult<Json<ApiResponse<UeActionResponse>>> {
     let imsi = Imsi::new(&imsi_path)?;
     let security_key = match req.security_key_hex.as_deref() {
@@ -762,7 +761,7 @@ async fn list_faults(State(state): State<AppState>) -> Json<ApiResponse<Vec<Faul
 
 async fn upsert_fault(
     State(state): State<AppState>,
-    Json(rule): Json<FaultRule>,
+    ApiJson(rule): ApiJson<FaultRule>,
 ) -> ApiResult<Json<ApiResponse<FaultRuleStatus>>> {
     let rule_id = rule.id.clone();
     state.engine.faults().upsert_rule(rule)?;
@@ -783,7 +782,7 @@ pub struct PatchFaultRequest {
 async fn patch_fault(
     State(state): State<AppState>,
     Path(rule_id): Path<String>,
-    Json(req): Json<PatchFaultRequest>,
+    ApiJson(req): ApiJson<PatchFaultRequest>,
 ) -> ApiResult<Json<ApiResponse<FaultRuleStatus>>> {
     state.engine.faults().set_enabled(&rule_id, req.enabled)?;
     let status = state
@@ -888,7 +887,7 @@ pub struct StartTrafficFlowResponse {
 
 async fn start_traffic_flow(
     State(state): State<AppState>,
-    Json(req): Json<StartTrafficFlowRequest>,
+    ApiJson(req): ApiJson<StartTrafficFlowRequest>,
 ) -> ApiResult<Json<ApiResponse<StartTrafficFlowResponse>>> {
     let target_ul_teid = resolve_target_ul_teid(&state.engine, req.target_ul_teid, req.imsi.as_deref(), req.ebi)?;
 
@@ -1018,7 +1017,7 @@ pub struct UpdateTrafficFlowResponse {
 async fn update_traffic_flow(
     State(state): State<AppState>,
     Path(flow_id): Path<u32>,
-    Json(req): Json<UpdateTrafficFlowRequest>,
+    ApiJson(req): ApiJson<UpdateTrafficFlowRequest>,
 ) -> ApiResult<Json<ApiResponse<UpdateTrafficFlowResponse>>> {
     let new_rate = match (req.rate_mode, req.rate_mbps) {
         (Some(mode), _) => mode,
@@ -1093,7 +1092,7 @@ pub struct StartPcapSessionRequest {
 
 async fn start_pcap_session(
     State(state): State<AppState>,
-    Json(req): Json<StartPcapSessionRequest>,
+    ApiJson(req): ApiJson<StartPcapSessionRequest>,
 ) -> ApiResult<Json<ApiResponse<PcapSessionInfo>>> {
     let info = match (req.gtpu_mode, req.gtpu_sample_rate) {
         (Some(mode), sample_rate) => state.engine.pcap().start_session_with_options(
@@ -1224,14 +1223,6 @@ async fn serve_web_css() -> impl IntoResponse {
 // ============================================================================
 // Parsing & Deserialization Helpers
 // ============================================================================
-
-fn parse_optional_json<T: Default + for<'de> Deserialize<'de>>(bytes: &[u8]) -> ApiResult<T> {
-    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        return Ok(T::default());
-    }
-    serde_json::from_slice(bytes)
-        .map_err(|err| ApiError::BadRequest(format!("invalid JSON body: {err}")))
-}
 
 fn parse_fixed_hex<const N: usize>(raw: &str) -> Result<[u8; N], String> {
     let trimmed = raw.trim();

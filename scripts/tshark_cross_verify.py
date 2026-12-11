@@ -261,6 +261,7 @@ def run_tshark(
         "-o", "ip.check_checksum:TRUE",
         "-o", "udp.check_checksum:TRUE",
         "-o", "sctp.checksum:crc-32c",
+        "-o", "nas-eps.null_decipher:FALSE",
     ]
     if enable_user0_nas:
         common_prefs.extend(["-o", UAT_USER0_NAS_EPS])

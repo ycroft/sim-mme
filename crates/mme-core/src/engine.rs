@@ -104,6 +104,7 @@ pub struct MmeEngine {
     pcap: Arc<PcapSessionManager>,
     events_tx: broadcast::Sender<SignalingEvent>,
     event_seq: AtomicU64,
+    next_assoc_id: AtomicU64,
     next_mme_ue_id: AtomicU32,
     next_m_tmsi: AtomicU32,
     enbs: DashMap<String, EnbHandle>,
@@ -166,6 +167,7 @@ impl MmeEngine {
             pcap,
             events_tx,
             event_seq: AtomicU64::new(1),
+            next_assoc_id: AtomicU64::new(1),
             next_mme_ue_id: AtomicU32::new(1),
             next_m_tmsi: AtomicU32::new(0xC000_0001),
             enbs: DashMap::new(),
@@ -627,7 +629,7 @@ impl MmeEngine {
             let tft = match TrafficFlowTemplate::new(vec![0x21, 0x31, 0x01, 0x02, 0x30, 0x11]) {
                 Ok(t) => t,
                 Err(err) => {
-                    let _ = self.gtpu.tunnels().remove_tunnel(ul_teid);
+                    self.remove_tunnel_and_flows(ul_teid);
                     return Err(CoreError::Nas(err));
                 }
             };
@@ -651,7 +653,7 @@ impl MmeEngine {
             let plain_nas = match act_ded.encode() {
                 Ok(b) => b,
                 Err(err) => {
-                    let _ = self.gtpu.tunnels().remove_tunnel(ul_teid);
+                    self.remove_tunnel_and_flows(ul_teid);
                     return Err(CoreError::Nas(err));
                 }
             };
@@ -666,7 +668,7 @@ impl MmeEngine {
             ) {
                 Ok(v) => v,
                 Err(err) => {
-                    let _ = self.gtpu.tunnels().remove_tunnel(ul_teid);
+                    self.remove_tunnel_and_flows(ul_teid);
                     return Err(err);
                 }
             };
@@ -1117,12 +1119,14 @@ impl MmeEngine {
         let peer_addr = assoc.peer_addr();
         let local_addr = assoc.local_addr();
         let outbound_streams = assoc.outbound_streams().max(1);
+        let my_assoc_id = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<OutboundSctpCmd>(OUTBOUND_CMD_CAPACITY);
 
         let mut current_enb_id = format!("peer-{peer_addr}");
-        self.enbs.insert(
+        if let Some(old) = self.enbs.insert(
             current_enb_id.clone(),
             EnbHandle {
+                assoc_id: my_assoc_id,
                 enb_id: current_enb_id.clone(),
                 global_enb_id: None,
                 enb_name: None,
@@ -1134,7 +1138,11 @@ impl MmeEngine {
                 outbound_streams,
                 outbound_tx: outbound_tx.clone(),
             },
-        );
+        ) {
+            if old.assoc_id != my_assoc_id {
+                let _ = old.outbound_tx.try_send(OutboundSctpCmd::Abort(None));
+            }
+        }
 
         self.emit_event(SignalingEvent {
             seq: 0,
@@ -1209,6 +1217,7 @@ impl MmeEngine {
                             let action = self
                                 .handle_ul_sctp_message(
                                     assoc.as_ref(),
+                                    my_assoc_id,
                                     &mut current_enb_id,
                                     &outbound_tx,
                                     sctp_msg,
@@ -1221,6 +1230,7 @@ impl MmeEngine {
                         Err(err) => {
                             debug!(
                                 enb_id = %current_enb_id,
+                                assoc_id = my_assoc_id,
                                 peer = %peer_addr,
                                 error = %err,
                                 "SCTP association receive ended"
@@ -1232,25 +1242,44 @@ impl MmeEngine {
             }
         }
 
-        if let Some(mut handle) = self.enbs.get_mut(&current_enb_id) {
-            handle.state = EnbState::Disconnected;
+        let owns_enb = {
+            if let Some(mut handle) = self.enbs.get_mut(&current_enb_id) {
+                if handle.assoc_id == my_assoc_id {
+                    handle.state = EnbState::Disconnected;
+                    true
+                } else {
+                    debug!(
+                        enb_id = %current_enb_id,
+                        my_assoc_id,
+                        owner_assoc_id = handle.assoc_id,
+                        "newer association owns enb_id -> skipping disconnect cleanup"
+                    );
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        if owns_enb {
+            self.cleanup_ues_for_enb(&current_enb_id);
+            self.emit_event(SignalingEvent {
+                seq: 0,
+                timestamp_ns: 0,
+                topic: "enb".to_string(),
+                direction: "INTERNAL".to_string(),
+                layer: "SCTP".to_string(),
+                enb_id: Some(current_enb_id),
+                imsi: None,
+                mme_ue_s1ap_id: None,
+                enb_ue_s1ap_id: None,
+                s1ap_procedure: None,
+                nas_msg: None,
+                summary: format!("SCTP association disconnected from {peer_addr}"),
+                fault_applied: None,
+                raw_hex: None,
+            });
         }
-        self.emit_event(SignalingEvent {
-            seq: 0,
-            timestamp_ns: 0,
-            topic: "enb".to_string(),
-            direction: "INTERNAL".to_string(),
-            layer: "SCTP".to_string(),
-            enb_id: Some(current_enb_id),
-            imsi: None,
-            mme_ue_s1ap_id: None,
-            enb_ue_s1ap_id: None,
-            s1ap_procedure: None,
-            nas_msg: None,
-            summary: format!("SCTP association disconnected from {peer_addr}"),
-            fault_applied: None,
-            raw_hex: None,
-        });
     }
 
     // ========================================================================
@@ -1260,6 +1289,7 @@ impl MmeEngine {
     async fn handle_ul_sctp_message(
         &self,
         assoc: &dyn SctpAssociation,
+        my_assoc_id: u64,
         current_enb_id: &mut String,
         outbound_tx: &mpsc::Sender<OutboundSctpCmd>,
         sctp_msg: SctpMessage,
@@ -1476,8 +1506,15 @@ impl MmeEngine {
             raw_hex: Some(hex::encode(&raw_bytes)),
         });
 
-        self.dispatch_s1ap_pdu(assoc, current_enb_id, outbound_tx, stream_id, pdu)
-            .await
+        self.dispatch_s1ap_pdu(
+            assoc,
+            my_assoc_id,
+            current_enb_id,
+            outbound_tx,
+            stream_id,
+            pdu,
+        )
+        .await
     }
 
     // ========================================================================
@@ -1716,6 +1753,7 @@ impl MmeEngine {
     async fn dispatch_s1ap_pdu(
         &self,
         assoc: &dyn SctpAssociation,
+        my_assoc_id: u64,
         current_enb_id: &mut String,
         outbound_tx: &mpsc::Sender<OutboundSctpCmd>,
         stream_id: u16,
@@ -1723,7 +1761,7 @@ impl MmeEngine {
     ) -> LoopAction {
         match (pdu.choice(), pdu.procedure()) {
             (PduChoice::InitiatingMessage, Some(ProcedureCode::S1Setup)) => {
-                self.handle_s1_setup_request(assoc, current_enb_id, outbound_tx, pdu)
+                self.handle_s1_setup_request(assoc, my_assoc_id, current_enb_id, outbound_tx, pdu)
                     .await
             }
             (PduChoice::InitiatingMessage, Some(ProcedureCode::InitialUeMessage)) => {
@@ -1863,6 +1901,7 @@ impl MmeEngine {
     async fn handle_s1_setup_request(
         &self,
         assoc: &dyn SctpAssociation,
+        my_assoc_id: u64,
         current_enb_id: &mut String,
         outbound_tx: &mpsc::Sender<OutboundSctpCmd>,
         pdu: S1apPdu,
@@ -1887,25 +1926,41 @@ impl MmeEngine {
         }
 
         if *current_enb_id != formatted_id {
-            self.enbs.remove(current_enb_id.as_str());
+            self.enbs
+                .remove_if(current_enb_id.as_str(), |_, h| h.assoc_id == my_assoc_id);
             *current_enb_id = formatted_id.clone();
         }
 
-        self.enbs.insert(
-            formatted_id.clone(),
-            EnbHandle {
-                enb_id: formatted_id.clone(),
-                global_enb_id: Some(req.global_enb_id),
-                enb_name: req.enb_name.clone(),
-                peer_addr: assoc.peer_addr(),
-                local_addr: assoc.local_addr(),
-                state: EnbState::Operational,
-                supported_tacs,
-                supported_plmns,
-                outbound_streams: assoc.outbound_streams().max(1),
-                outbound_tx: outbound_tx.clone(),
-            },
-        );
+        let new_handle = EnbHandle {
+            assoc_id: my_assoc_id,
+            enb_id: formatted_id.clone(),
+            global_enb_id: Some(req.global_enb_id),
+            enb_name: req.enb_name.clone(),
+            peer_addr: assoc.peer_addr(),
+            local_addr: assoc.local_addr(),
+            state: EnbState::Operational,
+            supported_tacs,
+            supported_plmns,
+            outbound_streams: assoc.outbound_streams().max(1),
+            outbound_tx: outbound_tx.clone(),
+        };
+
+        // Atomically install the fresh handle first so any superseded association exiting
+        // concurrently observes `handle.assoc_id != old.assoc_id` and never clobbers us.
+        if let Some(old) = self.enbs.insert(formatted_id.clone(), new_handle) {
+            if old.assoc_id != my_assoc_id {
+                info!(
+                    enb_id = %formatted_id,
+                    old_assoc_id = old.assoc_id,
+                    new_assoc_id = my_assoc_id,
+                    old_peer = %old.peer_addr,
+                    new_peer = %assoc.peer_addr(),
+                    "S1SetupRequest supersedes existing eNB association -> aborting old & cleaning stale UEs"
+                );
+                let _ = old.outbound_tx.try_send(OutboundSctpCmd::Abort(None));
+                self.cleanup_ues_for_enb(&formatted_id);
+            }
+        }
 
         let cfg = self.config();
         let resp = S1SetupResponse {
@@ -2378,6 +2433,26 @@ impl MmeEngine {
                             unprot.count
                         ),
                     );
+
+                    self.emit_event(SignalingEvent {
+                        seq: 0,
+                        timestamp_ns: 0,
+                        topic: "nas".to_string(),
+                        direction: "UL".to_string(),
+                        layer: "NAS".to_string(),
+                        enb_id: Some(enb_id.to_string()),
+                        imsi: Some(imsi.as_str().to_string()),
+                        mme_ue_s1ap_id: Some(mme_ue_id.0),
+                        enb_ue_s1ap_id: Some(enb_ue_id.value()),
+                        s1ap_procedure: Some("InitialUEMessage".to_string()),
+                        nas_msg: Some("ServiceRequest".to_string()),
+                        summary: format!(
+                            "UL ServiceRequest verified (NAS_COUNT={})",
+                            unprot.count
+                        ),
+                        fault_applied: None,
+                        raw_hex: Some(hex::encode(msg.nas_pdu.as_bytes())),
+                    });
 
                     Ok(ServiceRequestSetup {
                         imsi,
@@ -2994,6 +3069,24 @@ impl MmeEngine {
         let Ok((imsi, plain_nas, ul_count, mac_verified)) = decoded_ul else {
             return LoopAction::Continue;
         };
+
+        let plain_name = plain_nas_name(&plain_nas);
+        self.emit_event(SignalingEvent {
+            seq: 0,
+            timestamp_ns: 0,
+            topic: "nas".to_string(),
+            direction: "UL".to_string(),
+            layer: "NAS".to_string(),
+            enb_id: Some(enb_id.to_string()),
+            imsi: Some(imsi.as_str().to_string()),
+            mme_ue_s1ap_id: Some(mme_ue_id.0),
+            enb_ue_s1ap_id: Some(enb_ue_id.value()),
+            s1ap_procedure: Some("UplinkNASTransport".to_string()),
+            nas_msg: Some(plain_name.to_string()),
+            summary: format!("UL NAS {plain_name} (count={ul_count}, mac_ok={mac_verified})"),
+            fault_applied: None,
+            raw_hex: plain_nas.encode().ok().map(hex::encode),
+        });
 
         match plain_nas {
             PlainNasMessage::Emm(EmmMessage::AuthenticationFailure { cause, auts }) => {
@@ -4352,7 +4445,7 @@ impl MmeEngine {
                     .position(|b| b.ebi.value() == item.e_rab_id)
                 {
                     let removed = ue.bearers.remove(pos);
-                    let _ = self.gtpu.tunnels().remove_tunnel(removed.ul_teid);
+                    self.remove_tunnel_and_flows(removed.ul_teid);
                     warn!(
                         enb_id,
                         imsi = %ue.imsi,
@@ -4413,7 +4506,7 @@ impl MmeEngine {
                     .position(|b| b.ebi.value() == item.e_rab_id)
                 {
                     let removed = ue.bearers.remove(pos);
-                    let _ = self.gtpu.tunnels().remove_tunnel(removed.ul_teid);
+                    self.remove_tunnel_and_flows(removed.ul_teid);
                     info!(
                         enb_id,
                         imsi = %ue.imsi,
@@ -4449,7 +4542,7 @@ impl MmeEngine {
                 .position(|b| b.ebi.value() == item.e_rab_id)
             {
                 let removed = ue.bearers.remove(pos);
-                let _ = self.gtpu.tunnels().remove_tunnel(removed.ul_teid);
+                self.remove_tunnel_and_flows(removed.ul_teid);
                 info!(
                     enb_id,
                     imsi = %ue.imsi,
@@ -5463,11 +5556,16 @@ impl MmeEngine {
             .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |h| h.local_addr.ip())
     }
 
+    fn remove_tunnel_and_flows(&self, ul_teid: Teid) {
+        self.gtpu.stop_flows_for_teid(ul_teid);
+        let _ = self.gtpu.tunnels().remove_tunnel(ul_teid);
+    }
+
     fn remove_single_bearer(&self, mme_ue_id: MmeUeS1apId, e_rab_id: u8) {
         if let Some(mut ue) = self.ues.get_mut(&mme_ue_id) {
             if let Some(pos) = ue.bearers.iter().position(|b| b.ebi.value() == e_rab_id) {
                 let removed = ue.bearers.remove(pos);
-                let _ = self.gtpu.tunnels().remove_tunnel(removed.ul_teid);
+                self.remove_tunnel_and_flows(removed.ul_teid);
             }
         }
     }
@@ -5538,7 +5636,7 @@ impl MmeEngine {
     fn release_ue_bearers_and_ip(&self, mme_ue_id: MmeUeS1apId) {
         if let Some(mut ue) = self.ues.get_mut(&mme_ue_id) {
             for bearer in ue.bearers.drain(..) {
-                let _ = self.gtpu.tunnels().remove_tunnel(bearer.ul_teid);
+                self.remove_tunnel_and_flows(bearer.ul_teid);
             }
             if let Some(ip) = ue.ue_ip.take() {
                 self.ip_pool.release(ip);
@@ -5547,9 +5645,10 @@ impl MmeEngine {
     }
 
     fn release_ue_resources(&self, mme_ue_id: MmeUeS1apId) {
+        self.pending_identities.remove(&mme_ue_id);
         if let Some((_, ue)) = self.ues.remove(&mme_ue_id) {
             for bearer in ue.bearers {
-                let _ = self.gtpu.tunnels().remove_tunnel(bearer.ul_teid);
+                self.remove_tunnel_and_flows(bearer.ul_teid);
             }
             if let Some(ip) = ue.ue_ip {
                 self.ip_pool.release(ip);
@@ -5572,6 +5671,7 @@ impl MmeEngine {
         for mme_id in affected {
             self.release_ue_resources(mme_id);
         }
+        self.pending_identities.retain(|_, v| v.enb_id != enb_id);
     }
 
     fn extract_pdu_ue_hints(
@@ -6394,6 +6494,461 @@ file = "config/subscribers.csv"
             gtpu.shutdown().await;
         }
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn seed_attached_ue_with_flow(
+        engine: &MmeEngine,
+        enb_id: &str,
+        imsi_str: &str,
+        enb_ue_s1ap_id: u32,
+        peer_udp_addr: SocketAddr,
+        flow_id: u32,
+        bps: u64,
+    ) -> (mme_common::MmeUeS1apId, Teid, Ipv4Addr) {
+        use crate::context::{BearerContext, EmmState, UeContext};
+        use mme_common::{EnbUeS1apId, Guti, MmeUeS1apId, PlmnId};
+        use mme_gtpu::{RateMode, TrafficFlowConfig, TrafficProtocol};
+        use std::sync::atomic::Ordering;
+
+        let mme_ue_id = MmeUeS1apId(engine.next_mme_ue_id.fetch_add(1, Ordering::Relaxed));
+        let enb_ue_id = EnbUeS1apId::new(enb_ue_s1ap_id).expect("valid enb_ue_s1ap_id");
+        let imsi = Imsi::new(imsi_str).expect("valid imsi");
+        let m_tmsi = engine.next_m_tmsi.fetch_add(1, Ordering::Relaxed);
+        let guti = Guti {
+            plmn: PlmnId::parse("001", "01").expect("plmn"),
+            mmegi: 32768,
+            mmec: 1,
+            m_tmsi,
+        };
+        let ue_ip = engine.ip_pool().allocate().expect("allocate UE IP");
+        let ul_teid = engine.gtpu().tunnels().allocate_teid();
+        let dl_teid = Teid(0x5000_0000 | flow_id);
+
+        engine
+            .gtpu()
+            .tunnels()
+            .create_tunnel(TunnelEntry::new(
+                ul_teid,
+                peer_udp_addr,
+                dl_teid,
+                IpAddr::V4(ue_ip),
+                imsi.clone(),
+                Ebi::DEFAULT,
+                Qci::DEFAULT_INTERNET,
+                UserPlaneMode::BuiltinGenerator,
+            ))
+            .expect("create GTP-U tunnel");
+
+        engine
+            .gtpu()
+            .start_flow(TrafficFlowConfig {
+                flow_id,
+                target_ul_teid: ul_teid,
+                protocol: TrafficProtocol::Udp,
+                payload_size: 128,
+                rate_mode: RateMode::Cbr { bps },
+                duration_ms: None,
+                src_ip: Ipv4Addr::new(10, 200, 0, 1),
+                src_port: 5201,
+                dst_port: 5202,
+                echo_loopback: false,
+            })
+            .expect("start traffic flow");
+
+        let ue_ctx = UeContext {
+            mme_ue_s1ap_id: mme_ue_id,
+            enb_ue_s1ap_id: enb_ue_id,
+            enb_id: enb_id.to_string(),
+            stream_id: 1,
+            imsi: imsi.clone(),
+            guti,
+            emm_state: EmmState::RegisteredConnected,
+            ue_ip: Some(ue_ip),
+            kasme: None,
+            kenb: None,
+            nh: None,
+            ncc: 0,
+            nas_sec: None,
+            dcnr_capable: false,
+            nr_sec_caps: None,
+            ue_sec_caps: None,
+            ue_radio_capability: None,
+            last_tai: None,
+            last_ecgi: None,
+            bearers: vec![BearerContext {
+                ebi: Ebi::DEFAULT,
+                qci: Qci::DEFAULT_INTERNET,
+                ul_teid,
+                dl_addr: Some(peer_udp_addr),
+                dl_teid: Some(dl_teid),
+                is_endc_sgnb: false,
+                gbr_dl: None,
+                gbr_ul: None,
+                mbr_dl: None,
+                mbr_ul: None,
+            }],
+            pending_auth: None,
+            pending_handover: None,
+            secondary_rat_usage_ul: 0,
+            secondary_rat_usage_dl: 0,
+            detach_pending_release: false,
+        };
+
+        engine.ue_by_imsi.insert(imsi, mme_ue_id);
+        engine.ue_by_stmsi.insert(guti.s_tmsi(), mme_ue_id);
+        engine
+            .ue_by_enb_pair
+            .insert((enb_id.to_string(), enb_ue_id), mme_ue_id);
+        engine.ues.insert(mme_ue_id, ue_ctx);
+
+        (mme_ue_id, ul_teid, ue_ip)
+    }
+
+    fn build_s1_setup_pdu(macro_enb_id: u32, name: &str) -> mme_s1ap::S1apPdu {
+        use mme_common::PlmnId;
+        use mme_s1ap::{EnbId, GlobalEnbId, PagingDrx, S1SetupRequest, SupportedTaItem};
+
+        let plmn = PlmnId::parse("001", "01").expect("plmn");
+        S1SetupRequest {
+            global_enb_id: GlobalEnbId {
+                plmn,
+                enb_id: EnbId::Macro(macro_enb_id),
+            },
+            enb_name: Some(name.to_string()),
+            supported_tas: vec![SupportedTaItem {
+                tac: 1,
+                broadcast_plmns: vec![plmn],
+            }],
+            default_paging_drx: PagingDrx::V64,
+        }
+        .to_pdu()
+    }
+
+    #[tokio::test]
+    async fn disconnect_enb_cleans_up_ues_ips_tunnels_and_traffic_flows() {
+        use crate::context::EnbState;
+        use mme_s1ap::{PduChoice, ProcedureCode, S1apPdu};
+        use mme_transport::{
+            MemoryHub, SctpAssociation, SctpMessage, UserspaceSctpClient, UserspaceSctpConfig,
+            UserspaceSctpListener,
+        };
+        use tokio::sync::watch;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mme-engine-bug01-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        let gtpu = Arc::new(
+            GtpuUserPlane::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind gtpu"),
+        );
+        let engine = MmeEngine::new(
+            make_engine_config(&tmp_dir, "off"),
+            vec![],
+            Arc::clone(&gtpu),
+        )
+        .expect("new engine");
+
+        let peer_udp = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind peer udp");
+        let peer_udp_addr = peer_udp.local_addr().expect("peer udp addr");
+
+        let hub = Arc::new(MemoryHub::new());
+        let mme_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 36412));
+        let enb_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 40001));
+        let listener =
+            UserspaceSctpListener::bind(hub.bind(mme_addr), UserspaceSctpConfig::default())
+                .expect("bind SCTP listener");
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let engine_serve = Arc::clone(&engine);
+        let serve_task = tokio::spawn(async move {
+            let _ = engine_serve
+                .serve_listener(Box::new(listener), shutdown_rx)
+                .await;
+        });
+
+        let client = UserspaceSctpClient::connect(
+            hub.bind(enb_addr),
+            mme_addr,
+            UserspaceSctpConfig::default(),
+        )
+        .await
+        .expect("connect eNB SCTP");
+
+        // Complete S1Setup
+        let setup_wire = build_s1_setup_pdu(0x0019b, "eNB-BUG01")
+            .encode()
+            .expect("encode S1SetupRequest");
+        client
+            .send(SctpMessage::s1ap(0, setup_wire))
+            .await
+            .expect("send S1SetupRequest");
+        let resp_msg = tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .expect("S1SetupResponse timeout")
+            .expect("S1SetupResponse recv");
+        let resp_pdu = S1apPdu::decode(&resp_msg.payload).expect("decode S1SetupResponse");
+        assert_eq!(resp_pdu.choice(), PduChoice::SuccessfulOutcome);
+        assert_eq!(resp_pdu.procedure(), Some(ProcedureCode::S1Setup));
+
+        let enb_id = engine.list_enbs()[0].enb_id.clone();
+        assert_eq!(engine.list_enbs()[0].state, EnbState::Operational);
+
+        // Seed two attached UEs with allocated IPs, GTP-U tunnels, and live traffic flows
+        // (both low-rate async and high-rate dedicated OS thread flows)
+        let _ = seed_attached_ue_with_flow(
+            &engine,
+            &enb_id,
+            "001010000001001",
+            10,
+            peer_udp_addr,
+            1001,
+            400_000,
+        );
+        let _ = seed_attached_ue_with_flow(
+            &engine,
+            &enb_id,
+            "001010000001002",
+            11,
+            peer_udp_addr,
+            1002,
+            60_000_000,
+        );
+
+        assert_eq!(engine.list_enbs()[0].ue_count, 2);
+        assert_eq!(engine.list_ues().len(), 2);
+        assert_eq!(engine.ip_pool().allocated_count(), 2);
+        assert_eq!(engine.gtpu().tunnels().len(), 2);
+        assert_eq!(engine.gtpu().list_flows().len(), 2);
+
+        // Disconnect eNB -> MUST clean up ALL UEs, IPs, tunnels, and active traffic flows!
+        engine
+            .disconnect_enb(&enb_id, true)
+            .await
+            .expect("disconnect_enb");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while engine.list_enbs()[0].state != EnbState::Disconnected
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let enbs = engine.list_enbs();
+        assert_eq!(enbs.len(), 1);
+        assert_eq!(enbs[0].state, EnbState::Disconnected);
+        assert_eq!(enbs[0].ue_count, 0, "enb.ue_count must be 0 after disconnect");
+        assert!(engine.list_ues().is_empty(), "all UEs must be cleaned up");
+        assert_eq!(
+            engine.ip_pool().allocated_count(),
+            0,
+            "all UE IPs must be released back to IpPool"
+        );
+        assert!(
+            engine.gtpu().tunnels().is_empty(),
+            "all GTP-U tunnels must be removed"
+        );
+        assert!(
+            engine.gtpu().list_flows().is_empty(),
+            "all traffic flows must be stopped & removed"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = serve_task.await;
+        gtpu.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn rapid_reconnect_supersedes_old_assoc_without_clobbering_new_enb_or_ues() {
+        use crate::context::EnbState;
+        use mme_s1ap::{PduChoice, ProcedureCode, S1apPdu};
+        use mme_transport::{
+            MemoryHub, SctpAssociation, SctpMessage, UserspaceSctpClient, UserspaceSctpConfig,
+            UserspaceSctpListener,
+        };
+        use tokio::sync::watch;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mme-engine-bug02-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        let gtpu = Arc::new(
+            GtpuUserPlane::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind gtpu"),
+        );
+        let engine = MmeEngine::new(
+            make_engine_config(&tmp_dir, "off"),
+            vec![],
+            Arc::clone(&gtpu),
+        )
+        .expect("new engine");
+
+        let peer_udp = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind peer udp");
+        let peer_udp_addr = peer_udp.local_addr().expect("peer udp addr");
+
+        let hub = Arc::new(MemoryHub::new());
+        let mme_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 1, 1), 36412));
+        let enb_addr_1 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 1, 2), 40010));
+        let enb_addr_2 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 1, 2), 40011));
+        let listener =
+            UserspaceSctpListener::bind(hub.bind(mme_addr), UserspaceSctpConfig::default())
+                .expect("bind SCTP listener");
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let engine_serve = Arc::clone(&engine);
+        let serve_task = tokio::spawn(async move {
+            let _ = engine_serve
+                .serve_listener(Box::new(listener), shutdown_rx)
+                .await;
+        });
+
+        // 1. Association #1 connects & completes S1Setup for Macro eNB 0x0019b
+        let client1 = UserspaceSctpClient::connect(
+            hub.bind(enb_addr_1),
+            mme_addr,
+            UserspaceSctpConfig::default(),
+        )
+        .await
+        .expect("connect eNB assoc #1");
+        let setup_wire = build_s1_setup_pdu(0x0019b, "eNB-RECONNECT")
+            .encode()
+            .expect("encode S1SetupRequest");
+        client1
+            .send(SctpMessage::s1ap(0, setup_wire.clone()))
+            .await
+            .expect("send S1Setup #1");
+        let resp1 = tokio::time::timeout(Duration::from_secs(2), client1.recv())
+            .await
+            .expect("S1SetupResponse #1 timeout")
+            .expect("S1SetupResponse #1 recv");
+        assert_eq!(
+            S1apPdu::decode(&resp1.payload)
+                .expect("decode resp1")
+                .procedure(),
+            Some(ProcedureCode::S1Setup)
+        );
+
+        let enb_id = engine.list_enbs()[0].enb_id.clone();
+
+        // Seed stale UE #1 on Association #1 (with IP, tunnel, flow)
+        let _ = seed_attached_ue_with_flow(
+            &engine,
+            &enb_id,
+            "001010000002001",
+            20,
+            peer_udp_addr,
+            2001,
+            400_000,
+        );
+        assert_eq!(engine.list_enbs()[0].ue_count, 1);
+        assert_eq!(engine.ip_pool().allocated_count(), 1);
+        assert_eq!(engine.gtpu().tunnels().len(), 1);
+        assert_eq!(engine.gtpu().list_flows().len(), 1);
+
+        // 2. Rapid reconnect: Association #2 connects & sends S1Setup for the SAME enb_id
+        //    while Association #1 is still open!
+        let client2 = UserspaceSctpClient::connect(
+            hub.bind(enb_addr_2),
+            mme_addr,
+            UserspaceSctpConfig::default(),
+        )
+        .await
+        .expect("connect eNB assoc #2");
+        client2
+            .send(SctpMessage::s1ap(0, setup_wire))
+            .await
+            .expect("send S1Setup #2");
+        let resp2 = tokio::time::timeout(Duration::from_secs(2), client2.recv())
+            .await
+            .expect("S1SetupResponse #2 timeout")
+            .expect("S1SetupResponse #2 recv");
+        let resp2_pdu = S1apPdu::decode(&resp2.payload).expect("decode resp2");
+        assert_eq!(resp2_pdu.choice(), PduChoice::SuccessfulOutcome);
+        assert_eq!(resp2_pdu.procedure(), Some(ProcedureCode::S1Setup));
+
+        // Stale UE #1 from Association #1 must already be wiped!
+        assert!(
+            engine.list_ues().is_empty(),
+            "stale UE #1 must be cleaned up on S1Setup supersession"
+        );
+        assert_eq!(engine.ip_pool().allocated_count(), 0);
+        assert!(engine.gtpu().tunnels().is_empty());
+        assert!(engine.gtpu().list_flows().is_empty());
+
+        // Immediately seed live UE #2 on the new Association #2
+        let (_, _, ue2_ip) = seed_attached_ue_with_flow(
+            &engine,
+            &enb_id,
+            "001010000002002",
+            21,
+            peer_udp_addr,
+            2002,
+            400_000,
+        );
+
+        // Wait for old Association #1 to observe ABORT and finish exiting its server task!
+        let old_res = tokio::time::timeout(Duration::from_secs(2), client1.recv())
+            .await
+            .expect("old assoc #1 abort timeout");
+        assert!(
+            old_res.is_err(),
+            "superseded association #1 must be aborted by MME"
+        );
+        // Allow old run_enb_association exit path to fully execute
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 3. Verify old association exit NEVER clobbered new live eNB #2 or its UE #2!
+        let enbs = engine.list_enbs();
+        assert_eq!(enbs.len(), 1);
+        assert_eq!(
+            enbs[0].state,
+            EnbState::Operational,
+            "new eNB must remain Operational after old association exits"
+        );
+        assert_eq!(enbs[0].peer_addr, enb_addr_2);
+        assert_eq!(enbs[0].ue_count, 1);
+
+        let ues = engine.list_ues();
+        assert_eq!(ues.len(), 1);
+        assert_eq!(ues[0].imsi.as_str(), "001010000002002");
+        assert_eq!(ues[0].ue_ip, Some(ue2_ip));
+        assert_eq!(engine.ip_pool().allocated_count(), 1);
+        assert_eq!(engine.gtpu().tunnels().len(), 1);
+        assert_eq!(engine.gtpu().list_flows().len(), 1);
+
+        // 4. Clean disconnect of live Association #2 cleans up UE #2 completely
+        engine
+            .disconnect_enb(&enb_id, false)
+            .await
+            .expect("graceful disconnect assoc #2");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while engine.list_enbs()[0].state != EnbState::Disconnected
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(engine.list_enbs()[0].state, EnbState::Disconnected);
+        assert_eq!(engine.list_enbs()[0].ue_count, 0);
+        assert!(engine.list_ues().is_empty());
+        assert_eq!(engine.ip_pool().allocated_count(), 0);
+        assert!(engine.gtpu().tunnels().is_empty());
+        assert!(engine.gtpu().list_flows().is_empty());
+
+        let _ = shutdown_tx.send(true);
+        let _ = serve_task.await;
+        gtpu.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

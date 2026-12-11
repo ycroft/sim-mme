@@ -64,6 +64,7 @@ pub struct EnbSummary {
 /// Live handle to an eNB association stored in [`crate::MmeEngine`].
 #[derive(Debug, Clone)]
 pub struct EnbHandle {
+    pub assoc_id: u64,
     pub enb_id: String,
     pub global_enb_id: Option<GlobalEnbId>,
     pub enb_name: Option<String>,

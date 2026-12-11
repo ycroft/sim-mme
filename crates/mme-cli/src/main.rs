@@ -21,11 +21,17 @@ use mme_gtpu::{
     parse_ipv4_icmp_echo, parse_ipv4_udp_packet, GtpuMessageType, GtpuPacket, GtpuUserPlane,
     MmetProbeHeader, GTPU_PORT,
 };
-use mme_nas::NasPdu as NasWirePdu;
-use mme_s1ap::{Cause, CauseRadioNetwork, IeValue, S1apIe, S1apPdu};
+use mme_nas::{EmmMessage, NasPdu as NasWirePdu, PlainNasMessage, SecurityHeaderType};
+use mme_s1ap::{
+    Cause, CauseRadioNetwork, DownlinkNasTransport, ERabModifyRequest, ERabReleaseCommand,
+    ERabSetupRequest, IeValue, MmeConfigurationUpdate, NasPdu as S1apNasPdu, OverloadStart,
+    OverloadStop, Paging, PduChoice, ProcedureCode, Reset, ResetAcknowledge, S1apIe, S1apPdu,
+    UeContextModificationRequest, UeContextReleaseCommand, UeContextReleaseComplete, UePagingId,
+    UeS1apIds, UplinkNasTransport,
+};
 use mme_sim_enb::{
-    AttachSummary, GtpuPeerStats, SimEnbClient, SimEnbConfig, SimGtpuPeer, SimUe, SimUeConfig,
-    ALL_EEA_MASK, ALL_EIA_MASK, DEFAULT_IMEISV, DEFAULT_NR_SEC_CAP,
+    AttachSummary, GtpuPeerStats, SimEnbClient, SimEnbConfig, SimEnbError, SimGtpuPeer, SimUe,
+    SimUeConfig, ALL_EEA_MASK, ALL_EIA_MASK, DEFAULT_IMEISV, DEFAULT_NR_SEC_CAP,
 };
 use mme_transport::{
     list_npcap_adapters, npcap_version, tun_interface_ipv4, IpPacketCarrier, MacAddr,
@@ -36,7 +42,7 @@ use mme_transport::{
 use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::watch;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::tshark_matrix::{
     attach_gtpu_pcap_mirror, build_tshark_matrix, generate_e2e_pcapng, MatrixError,
@@ -225,6 +231,14 @@ struct RunArgs {
     /// Override PCAPNG capture output directory
     #[arg(long)]
     pcap_dir: Option<PathBuf>,
+
+    /// Override SCTP HEARTBEAT interval in milliseconds (clamped to >= 500 ms)
+    #[arg(long)]
+    heartbeat_interval_ms: Option<u64>,
+
+    /// Override maximum consecutive unacknowledged SCTP HEARTBEATs before timeout (clamped to >= 1)
+    #[arg(long)]
+    max_heartbeat_missed: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
@@ -291,6 +305,14 @@ struct SimEnbArgs {
     /// Duration in milliseconds to hold traffic/echo observation windows (`0` to skip wait)
     #[arg(long, default_value_t = 250)]
     traffic_ms: u64,
+
+    /// Optional explicit local IPv4 address for the virtual MeNB GTP-U peer (default: derived from `--enb-id`)
+    #[arg(long)]
+    menb_gtpu_ip: Option<Ipv4Addr>,
+
+    /// Optional explicit local IPv4 address for the virtual SgNB GTP-U peer (default: derived from `--enb-id`)
+    #[arg(long)]
+    sgnb_gtpu_ip: Option<Ipv4Addr>,
 }
 
 #[derive(Debug, Args)]
@@ -876,6 +898,12 @@ async fn cmd_run(args: &RunArgs) -> Result<(), CliError> {
     if let Some(enable_tun) = args.enable_tun {
         cfg.s1_u.enable_tun = enable_tun;
     }
+    if let Some(heartbeat_interval_ms) = args.heartbeat_interval_ms {
+        cfg.s1_mme.heartbeat_interval_ms = heartbeat_interval_ms;
+    }
+    if let Some(max_heartbeat_missed) = args.max_heartbeat_missed {
+        cfg.s1_mme.max_heartbeat_missed = max_heartbeat_missed;
+    }
 
     // Resolve SCTP backend (CLI flag takes precedence over config file) and synchronize cfg.s1_mme
     let (resolved_backend, npcap_cfg) =
@@ -936,7 +964,8 @@ async fn cmd_run(args: &RunArgs) -> Result<(), CliError> {
     let sctp_cfg = UserspaceSctpConfig {
         outbound_streams: cfg.s1_mme.outbound_streams,
         inbound_streams: cfg.s1_mme.inbound_streams,
-        heartbeat_interval: Duration::from_millis(cfg.s1_mme.heartbeat_interval_ms.max(1000)),
+        heartbeat_interval: Duration::from_millis(cfg.s1_mme.heartbeat_interval_ms.max(500)),
+        max_heartbeat_missed: cfg.s1_mme.max_heartbeat_missed.max(1),
         ..UserspaceSctpConfig::default()
     };
 
@@ -1158,20 +1187,517 @@ fn format_display_host(addr: SocketAddr) -> String {
     }
 }
 
+const DEFAULT_SIM_ENB_ID: u32 = 0x00102;
+
 #[derive(Debug, Serialize)]
 struct SimEnbResultSummary {
     scenario: SimEnbScenario,
     mme_addr: SocketAddr,
     mme_name: Option<String>,
     imsi: String,
+    menb_gtpu_addr: SocketAddr,
+    sgnb_gtpu_addr: Option<SocketAddr>,
     attach: AttachSummary,
     gtpu_echo_ok: bool,
     endc_modified_erabs: Option<usize>,
+    interactive_handled_pdus: u64,
     context_released: bool,
     service_request_ok: bool,
     detached: bool,
     menb_gtpu_stats: GtpuPeerStats,
     sgnb_gtpu_stats: Option<GtpuPeerStats>,
+}
+
+/// Derives deterministic, collision-free loopback IPv4 addresses for virtual MeNB and SgNB GTP-U peers.
+///
+/// Preserves `127.0.0.2` / `127.0.0.3` for the default `enb_id = 0x00102` (258) for backwards
+/// compatibility, while mapping every other `enb_id` to unique `127.<octet2>.<octet3>.{2,3}`
+/// loopback addresses (`octet2` in `1..=128`) so concurrent multi-eNB instances never collide on port 2152.
+fn derive_sim_enb_gtpu_ips(
+    enb_id: u32,
+    menb_override: Option<Ipv4Addr>,
+    sgnb_override: Option<Ipv4Addr>,
+) -> (Ipv4Addr, Ipv4Addr) {
+    let (default_menb, default_sgnb) = if enb_id == DEFAULT_SIM_ENB_ID {
+        (Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3))
+    } else {
+        let octet2 = 1u8.saturating_add(((enb_id >> 8) & 0x7F) as u8);
+        let octet3 = (enb_id & 0xFF) as u8;
+        (
+            Ipv4Addr::new(127, octet2, octet3, 2),
+            Ipv4Addr::new(127, octet2, octet3, 3),
+        )
+    };
+    (
+        menb_override.unwrap_or(default_menb),
+        sgnb_override.unwrap_or(default_sgnb),
+    )
+}
+
+fn ue_stream_id_for_client(client: &SimEnbClient, enb_ue_s1ap_id: u32) -> u16 {
+    let outbound = client.assoc().outbound_streams();
+    if outbound <= 1 {
+        0
+    } else {
+        1 + ((enb_ue_s1ap_id as u16) % (outbound - 1))
+    }
+}
+
+fn imsi_matches_tbcd(imsi_digits: &str, tbcd: &[u8]) -> bool {
+    let mut decoded = String::with_capacity(tbcd.len().saturating_mul(2));
+    for &byte in tbcd {
+        let lo = byte & 0x0F;
+        if lo <= 9 {
+            decoded.push((b'0' + lo) as char);
+        }
+        let hi = (byte >> 4) & 0x0F;
+        if hi <= 9 {
+            decoded.push((b'0' + hi) as char);
+        }
+    }
+    decoded == imsi_digits
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct InteractiveStats {
+    handled_pdus: u64,
+    ue_is_idle: bool,
+    ue_detached: bool,
+    association_closed: bool,
+    interrupted: bool,
+}
+
+async fn serve_interactive_window(
+    client: &mut SimEnbClient,
+    ue: &mut SimUe,
+    hold_ms: u64,
+    next_dl_teid: &mut u32,
+) -> InteractiveStats {
+    let mut stats = InteractiveStats::default();
+    if hold_ms == 0 {
+        return stats;
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(hold_ms);
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let poll_timeout = remaining.min(Duration::from_millis(250));
+
+        let recv_res = tokio::select! {
+            biased;
+            sig = &mut ctrl_c => {
+                match sig {
+                    Ok(()) => info!("Ctrl+C received; exiting sim-enb interactive responder loop"),
+                    Err(err) => warn!(error = %err, "Failed to listen for Ctrl+C in interactive loop"),
+                }
+                stats.interrupted = true;
+                break;
+            }
+            res = client.recv_next_pdu(poll_timeout) => res,
+        };
+
+        let pdu = match recv_res {
+            Ok(pdu) => pdu,
+            Err(SimEnbError::Timeout { .. }) => continue,
+            Err(SimEnbError::Transport(err)) => {
+                info!(
+                    error = %err,
+                    "SCTP association closed/aborted by MME; exiting sim-enb interactive loop"
+                );
+                stats.association_closed = true;
+                break;
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to receive/decode S1AP PDU in interactive loop");
+                continue;
+            }
+        };
+
+        match (pdu.choice(), pdu.procedure()) {
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::ERabSetup)) => {
+                match ERabSetupRequest::from_pdu(&pdu) {
+                    Ok(req) => {
+                        let dl_teid = Teid(*next_dl_teid);
+                        let step = req.e_rabs_to_be_setup.len().max(1) as u32;
+                        *next_dl_teid = next_dl_teid.wrapping_add(step);
+                        match client.handle_erab_setup_request(&req, ue, dl_teid).await {
+                            Ok(_) => {
+                                stats.handled_pdus = stats.handled_pdus.saturating_add(1);
+                                info!(
+                                    count = req.e_rabs_to_be_setup.len(),
+                                    %dl_teid,
+                                    "Interactive loop handled E-RABSetupRequest"
+                                );
+                            }
+                            Err(SimEnbError::Transport(err)) => {
+                                info!(error = %err, "SCTP closed while handling E-RABSetupRequest");
+                                stats.association_closed = true;
+                                break;
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "Failed to handle E-RABSetupRequest");
+                            }
+                        }
+                    }
+                    Err(err) => warn!(error = %err, "Failed to parse E-RABSetupRequest"),
+                }
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::ERabModify)) => {
+                match ERabModifyRequest::from_pdu(&pdu) {
+                    Ok(req) => match client.handle_erab_modify_request(&req).await {
+                        Ok(_) => {
+                            stats.handled_pdus = stats.handled_pdus.saturating_add(1);
+                            info!(
+                                count = req.e_rabs_to_be_modified.len(),
+                                "Interactive loop handled E-RABModifyRequest"
+                            );
+                        }
+                        Err(SimEnbError::Transport(err)) => {
+                            info!(error = %err, "SCTP closed while handling E-RABModifyRequest");
+                            stats.association_closed = true;
+                            break;
+                        }
+                        Err(err) => warn!(error = %err, "Failed to handle E-RABModifyRequest"),
+                    },
+                    Err(err) => warn!(error = %err, "Failed to parse E-RABModifyRequest"),
+                }
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::ERabRelease)) => {
+                match ERabReleaseCommand::from_pdu(&pdu) {
+                    Ok(cmd) => match client.handle_erab_release_command(&cmd, ue).await {
+                        Ok(_) => {
+                            stats.handled_pdus = stats.handled_pdus.saturating_add(1);
+                            info!(
+                                count = cmd.e_rabs_to_be_released.len(),
+                                "Interactive loop handled E-RABReleaseCommand"
+                            );
+                        }
+                        Err(SimEnbError::Transport(err)) => {
+                            info!(error = %err, "SCTP closed while handling E-RABReleaseCommand");
+                            stats.association_closed = true;
+                            break;
+                        }
+                        Err(err) => warn!(error = %err, "Failed to handle E-RABReleaseCommand"),
+                    },
+                    Err(err) => warn!(error = %err, "Failed to parse E-RABReleaseCommand"),
+                }
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::UeContextRelease)) => {
+                match UeContextReleaseCommand::from_pdu(&pdu) {
+                    Ok(cmd) => {
+                        let (mme_ue_s1ap_id, enb_ue_s1ap_id) = match cmd.ue_s1ap_ids {
+                            UeS1apIds::UeS1apIdPair(pair) => {
+                                (pair.mme_ue_s1ap_id, pair.enb_ue_s1ap_id)
+                            }
+                            UeS1apIds::MmeUeS1apId(mme_id) => (mme_id, ue.enb_ue_s1ap_id.value()),
+                        };
+                        let comp = UeContextReleaseComplete {
+                            mme_ue_s1ap_id,
+                            enb_ue_s1ap_id,
+                            criticality_diagnostics: None,
+                        };
+                        let stream_id = ue_stream_id_for_client(client, enb_ue_s1ap_id);
+                        match client.send_pdu(stream_id, &comp.to_pdu()).await {
+                            Ok(()) => {
+                                stats.ue_is_idle = true;
+                                ue.is_endc_active = false;
+                                stats.handled_pdus = stats.handled_pdus.saturating_add(1);
+                                info!(
+                                    mme_ue_s1ap_id,
+                                    enb_ue_s1ap_id,
+                                    cause = ?cmd.cause,
+                                    "Interactive loop handled UEContextReleaseCommand"
+                                );
+                            }
+                            Err(SimEnbError::Transport(err)) => {
+                                info!(error = %err, "SCTP closed while sending UEContextReleaseComplete");
+                                stats.association_closed = true;
+                                break;
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "Failed to send UEContextReleaseComplete");
+                            }
+                        }
+                    }
+                    Err(err) => warn!(error = %err, "Failed to parse UEContextReleaseCommand"),
+                }
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::Paging)) => {
+                match Paging::from_pdu(&pdu) {
+                    Ok(paging) => {
+                        let matches_ue = match &paging.ue_paging_id {
+                            UePagingId::STmsi(stmsi) => {
+                                ue.guti.map(|g| g.s_tmsi() == *stmsi).unwrap_or(true)
+                            }
+                            UePagingId::Imsi(tbcd) => imsi_matches_tbcd(ue.imsi().as_str(), tbcd),
+                        };
+                        if stats.ue_is_idle && !stats.ue_detached && matches_ue {
+                            match client.service_request(ue).await {
+                                Ok(()) => {
+                                    stats.ue_is_idle = false;
+                                    stats.handled_pdus = stats.handled_pdus.saturating_add(1);
+                                    info!(
+                                        imsi = %ue.imsi(),
+                                        "Interactive loop answered Paging with Service Request"
+                                    );
+                                }
+                                Err(SimEnbError::Transport(err)) => {
+                                    info!(error = %err, "SCTP closed during Service Request for Paging");
+                                    stats.association_closed = true;
+                                    break;
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, "Failed to answer Paging with Service Request");
+                                }
+                            }
+                        } else {
+                            debug!(
+                                matches_ue,
+                                ue_is_idle = stats.ue_is_idle,
+                                ue_detached = stats.ue_detached,
+                                "Ignoring Paging PDU (UE not idle or non-matching identity)"
+                            );
+                        }
+                    }
+                    Err(err) => warn!(error = %err, "Failed to parse Paging"),
+                }
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::DownlinkNasTransport)) => {
+                match DownlinkNasTransport::from_pdu(&pdu) {
+                    Ok(dl) => {
+                        let raw_nas = dl.nas_pdu.as_bytes();
+                        let plain_nas = match NasWirePdu::decode(raw_nas) {
+                            Ok(NasWirePdu::Plain(plain)) => Some(plain),
+                            Ok(NasWirePdu::Protected(_)) => {
+                                if let Some(sec) = ue.nas_sec.as_mut() {
+                                    match sec.unprotect_dl(raw_nas) {
+                                        Ok(unprot) => Some(unprot.pdu),
+                                        Err(err) => {
+                                            warn!(
+                                                error = %err,
+                                                "Failed to unprotect DL NAS PDU in interactive loop"
+                                            );
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    warn!("Received protected DL NAS PDU without active NAS security context");
+                                    None
+                                }
+                            }
+                            Ok(NasWirePdu::ServiceRequest(_)) => {
+                                debug!("Ignoring unexpected DL ServiceRequest NAS PDU in interactive loop");
+                                None
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "Failed to decode DL NAS PDU in interactive loop");
+                                None
+                            }
+                        };
+
+                        match plain_nas {
+                            Some(PlainNasMessage::Emm(EmmMessage::DetachRequestMt(_))) => {
+                                let reply_nas = match EmmMessage::DetachAccept.encode() {
+                                    Ok(plain) => {
+                                        if let Some(sec) = ue.nas_sec.as_mut() {
+                                            match sec.protect_ul(
+                                                SecurityHeaderType::IntegrityProtectedAndCiphered,
+                                                &plain,
+                                            ) {
+                                                Ok(wire) => Some(wire),
+                                                Err(err) => {
+                                                    warn!(error = %err, "Failed to protect DetachAccept");
+                                                    None
+                                                }
+                                            }
+                                        } else {
+                                            Some(plain)
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "Failed to encode DetachAccept");
+                                        None
+                                    }
+                                };
+
+                                if let Some(reply_nas) = reply_nas {
+                                    let ul = UplinkNasTransport {
+                                        mme_ue_s1ap_id: dl.mme_ue_s1ap_id,
+                                        enb_ue_s1ap_id: dl.enb_ue_s1ap_id,
+                                        nas_pdu: S1apNasPdu::new(reply_nas),
+                                        eutran_cgi: client.config().eutran_cgi(),
+                                        tai: client.config().tai(),
+                                    };
+                                    let stream_id =
+                                        ue_stream_id_for_client(client, dl.enb_ue_s1ap_id);
+                                    match client.send_pdu(stream_id, &ul.to_pdu()).await {
+                                        Ok(()) => {
+                                            stats.ue_detached = true;
+                                            stats.handled_pdus =
+                                                stats.handled_pdus.saturating_add(1);
+                                            info!(
+                                                imsi = %ue.imsi(),
+                                                "Interactive loop replied DetachAccept to MT DetachRequest"
+                                            );
+                                        }
+                                        Err(SimEnbError::Transport(err)) => {
+                                            info!(error = %err, "SCTP closed while sending DetachAccept");
+                                            stats.association_closed = true;
+                                            break;
+                                        }
+                                        Err(err) => {
+                                            warn!(error = %err, "Failed to send DetachAccept");
+                                        }
+                                    }
+                                }
+                            }
+                            Some(PlainNasMessage::Emm(EmmMessage::IdentityRequest(id_req))) => {
+                                match ue.build_identity_response(id_req.identity_type) {
+                                    Ok(reply_nas) => {
+                                        let ul = UplinkNasTransport {
+                                            mme_ue_s1ap_id: dl.mme_ue_s1ap_id,
+                                            enb_ue_s1ap_id: dl.enb_ue_s1ap_id,
+                                            nas_pdu: S1apNasPdu::new(reply_nas),
+                                            eutran_cgi: client.config().eutran_cgi(),
+                                            tai: client.config().tai(),
+                                        };
+                                        let stream_id =
+                                            ue_stream_id_for_client(client, dl.enb_ue_s1ap_id);
+                                        match client.send_pdu(stream_id, &ul.to_pdu()).await {
+                                            Ok(()) => {
+                                                stats.handled_pdus =
+                                                    stats.handled_pdus.saturating_add(1);
+                                                info!(
+                                                    imsi = %ue.imsi(),
+                                                    id_type = ?id_req.identity_type,
+                                                    "Interactive loop replied IdentityResponse"
+                                                );
+                                            }
+                                            Err(SimEnbError::Transport(err)) => {
+                                                info!(error = %err, "SCTP closed while sending IdentityResponse");
+                                                stats.association_closed = true;
+                                                break;
+                                            }
+                                            Err(err) => {
+                                                warn!(error = %err, "Failed to send IdentityResponse");
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "Failed to build IdentityResponse");
+                                    }
+                                }
+                            }
+                            Some(other) => {
+                                debug!(nas = ?other, "Ignoring unhandled DL NAS message in interactive loop");
+                            }
+                            None => {}
+                        }
+                    }
+                    Err(err) => warn!(error = %err, "Failed to parse DownlinkNASTransport"),
+                }
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::Reset)) => {
+                match Reset::from_pdu(&pdu) {
+                    Ok(reset) => {
+                        let ack = ResetAcknowledge {
+                            ue_associated_logical_s1_connection_list: None,
+                            criticality_diagnostics: None,
+                        };
+                        match client.send_pdu(0, &ack.to_pdu()).await {
+                            Ok(()) => {
+                                stats.ue_is_idle = true;
+                                ue.is_endc_active = false;
+                                stats.handled_pdus = stats.handled_pdus.saturating_add(1);
+                                info!(
+                                    cause = ?reset.cause,
+                                    "Interactive loop handled MME Reset -> ResetAcknowledge"
+                                );
+                            }
+                            Err(SimEnbError::Transport(err)) => {
+                                info!(error = %err, "SCTP closed while sending ResetAcknowledge");
+                                stats.association_closed = true;
+                                break;
+                            }
+                            Err(err) => warn!(error = %err, "Failed to send ResetAcknowledge"),
+                        }
+                    }
+                    Err(err) => warn!(error = %err, "Failed to parse Reset"),
+                }
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::MmeConfigurationUpdate)) => {
+                match MmeConfigurationUpdate::from_pdu(&pdu) {
+                    Ok(req) => match client.handle_mme_configuration_update(&req).await {
+                        Ok(_) => {
+                            stats.handled_pdus = stats.handled_pdus.saturating_add(1);
+                            info!("Interactive loop handled MMEConfigurationUpdate");
+                        }
+                        Err(SimEnbError::Transport(err)) => {
+                            info!(error = %err, "SCTP closed while handling MMEConfigurationUpdate");
+                            stats.association_closed = true;
+                            break;
+                        }
+                        Err(err) => warn!(error = %err, "Failed to handle MMEConfigurationUpdate"),
+                    },
+                    Err(err) => warn!(error = %err, "Failed to parse MMEConfigurationUpdate"),
+                }
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::UeContextModification)) => {
+                match UeContextModificationRequest::from_pdu(&pdu) {
+                    Ok(req) => match client.handle_ue_context_modification_request(&req).await {
+                        Ok(_) => {
+                            stats.handled_pdus = stats.handled_pdus.saturating_add(1);
+                            info!("Interactive loop handled UEContextModificationRequest");
+                        }
+                        Err(SimEnbError::Transport(err)) => {
+                            info!(error = %err, "SCTP closed while handling UEContextModificationRequest");
+                            stats.association_closed = true;
+                            break;
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "Failed to handle UEContextModificationRequest");
+                        }
+                    },
+                    Err(err) => warn!(error = %err, "Failed to parse UEContextModificationRequest"),
+                }
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::OverloadStart)) => {
+                match OverloadStart::from_pdu(&pdu) {
+                    Ok(msg) => {
+                        client.handle_overload_start(&msg);
+                        stats.handled_pdus = stats.handled_pdus.saturating_add(1);
+                    }
+                    Err(err) => warn!(error = %err, "Failed to parse OverloadStart"),
+                }
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::OverloadStop)) => {
+                match OverloadStop::from_pdu(&pdu) {
+                    Ok(msg) => {
+                        client.handle_overload_stop(&msg);
+                        stats.handled_pdus = stats.handled_pdus.saturating_add(1);
+                    }
+                    Err(err) => warn!(error = %err, "Failed to parse OverloadStop"),
+                }
+            }
+            _ => {
+                debug!(
+                    choice = ?pdu.choice(),
+                    procedure_code = pdu.procedure_code(),
+                    procedure = ?pdu.procedure(),
+                    "Ignoring unhandled S1AP PDU in sim-enb interactive loop"
+                );
+            }
+        }
+    }
+
+    stats
 }
 
 async fn bind_sim_gtpu_peer_preferred(
@@ -1199,13 +1725,23 @@ async fn cmd_sim_enb(args: &SimEnbArgs) -> Result<(), CliError> {
     let amf = decode_fixed_hex::<2>(&args.amf, "amf")?;
     let plmn = parse_plmn_arg(&args.plmn)?;
 
-    let menb_peer = bind_sim_gtpu_peer_preferred(Ipv4Addr::new(127, 0, 0, 2), true).await?;
+    let (menb_ip, sgnb_ip) =
+        derive_sim_enb_gtpu_ips(args.enb_id, args.menb_gtpu_ip, args.sgnb_gtpu_ip);
+    let menb_peer = bind_sim_gtpu_peer_preferred(menb_ip, true).await?;
     let sgnb_peer = match args.scenario {
         SimEnbScenario::Attach => None,
         SimEnbScenario::Endc | SimEnbScenario::Full => {
-            Some(bind_sim_gtpu_peer_preferred(Ipv4Addr::new(127, 0, 0, 3), true).await?)
+            Some(bind_sim_gtpu_peer_preferred(sgnb_ip, true).await?)
         }
     };
+    let menb_gtpu_addr = menb_peer.local_addr();
+    let sgnb_gtpu_addr = sgnb_peer.as_ref().map(SimGtpuPeer::local_addr);
+    info!(
+        enb_id = format_args!("{:#07x}", args.enb_id),
+        menb_gtpu_addr = %menb_gtpu_addr,
+        sgnb_gtpu_addr = ?sgnb_gtpu_addr,
+        "Bound virtual eNB GTP-U peer sockets"
+    );
 
     let bind_ip = match args.mme {
         SocketAddr::V4(v4) if v4.ip().is_loopback() => SocketAddr::V4(SocketAddrV4::new(
@@ -1264,37 +1800,67 @@ async fn cmd_sim_enb(args: &SimEnbArgs) -> Result<(), CliError> {
         .await
         .is_ok();
 
-    if args.traffic_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(args.traffic_ms)).await;
-    }
-
-    // 3. EN-DC Option 3x bearer split (if requested)
+    // 3. EN-DC Option 3x bearer split (if requested) — serve interactive DL S1AP/NAS during
+    //    the short pre-switch window (at most 500ms) so early Detach/Reset/Bearer commands
+    //    are handled cleanly instead of racing `E-RABModificationConfirm`.
+    let mut next_dl_teid: u32 = 0x1100_0002;
     let mut endc_modified_erabs = None;
+    let mut pre_interactive = InteractiveStats::default();
     if let Some(sgnb) = &sgnb_peer {
-        let mod_conf = client
-            .trigger_endc_option3x(&mut ue, sgnb, Teid(0x5500_0001))
-            .await?;
-        endc_modified_erabs = Some(
-            mod_conf
-                .e_rabs_modified
-                .as_ref()
-                .map(Vec::len)
-                .unwrap_or(0),
-        );
-        if args.traffic_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(args.traffic_ms)).await;
+        let pre_switch_ms = args.traffic_ms.min(500);
+        if pre_switch_ms > 0 {
+            pre_interactive =
+                serve_interactive_window(&mut client, &mut ue, pre_switch_ms, &mut next_dl_teid)
+                    .await;
+        }
+        if !pre_interactive.association_closed
+            && !pre_interactive.interrupted
+            && !pre_interactive.ue_detached
+            && !pre_interactive.ue_is_idle
+        {
+            let mod_conf = client
+                .trigger_endc_option3x(&mut ue, sgnb, Teid(0x5500_0001))
+                .await?;
+            endc_modified_erabs = Some(
+                mod_conf
+                    .e_rabs_modified
+                    .as_ref()
+                    .map(Vec::len)
+                    .unwrap_or(0),
+            );
         }
     }
 
+    // 3b. Interactive live S1AP/NAS responder window for the full `--traffic-ms` hold duration
+    let mut interactive = if !pre_interactive.association_closed
+        && !pre_interactive.interrupted
+        && !pre_interactive.ue_detached
+    {
+        serve_interactive_window(&mut client, &mut ue, args.traffic_ms, &mut next_dl_teid).await
+    } else {
+        InteractiveStats::default()
+    };
+    interactive.handled_pdus += pre_interactive.handled_pdus;
+    interactive.ue_is_idle |= pre_interactive.ue_is_idle;
+    interactive.ue_detached |= pre_interactive.ue_detached;
+    interactive.association_closed |= pre_interactive.association_closed;
+    interactive.interrupted |= pre_interactive.interrupted;
+
     // 4. Full lifecycle (Release -> Service Request -> MO Detach)
-    let mut context_released = false;
+    let mut context_released = interactive.ue_is_idle;
     let mut service_request_ok = false;
-    let mut detached = false;
-    if args.scenario == SimEnbScenario::Full {
-        client
-            .release_ue_context(&mut ue, Cause::RadioNetwork(CauseRadioNetwork::UserInactivity))
-            .await?;
-        context_released = true;
+    let mut detached = interactive.ue_detached;
+    if args.scenario == SimEnbScenario::Full
+        && !interactive.association_closed
+        && !interactive.interrupted
+        && !interactive.ue_detached
+    {
+        if !interactive.ue_is_idle {
+            client
+                .release_ue_context(&mut ue, Cause::RadioNetwork(CauseRadioNetwork::UserInactivity))
+                .await?;
+            context_released = true;
+        }
 
         client.service_request(&mut ue).await?;
         service_request_ok = true;
@@ -1309,16 +1875,23 @@ async fn cmd_sim_enb(args: &SimEnbArgs) -> Result<(), CliError> {
     if let Some(sgnb) = sgnb_peer {
         sgnb.shutdown().await;
     }
-    client.shutdown().await?;
+    if let Err(err) = client.shutdown().await {
+        if !interactive.association_closed {
+            return Err(err.into());
+        }
+    }
 
     let summary = SimEnbResultSummary {
         scenario: args.scenario,
         mme_addr: args.mme,
         mme_name: s1_resp.mme_name,
         imsi: imsi.to_string(),
+        menb_gtpu_addr,
+        sgnb_gtpu_addr,
         attach,
         gtpu_echo_ok,
         endc_modified_erabs,
+        interactive_handled_pdus: interactive.handled_pdus,
         context_released,
         service_request_ok,
         detached,
@@ -1951,5 +2524,90 @@ file = "config/subscribers.csv"
         let sctp_json = decode_to_json(CodecLayer::Sctp, &sctp_bytes).expect("decode sctp");
         assert_eq!(sctp_json["crc32c_valid"], true);
         assert!(sctp_json["chunks"][0]["decoded_s1ap"].is_object());
+    }
+
+    #[test]
+    fn sim_enb_gtpu_ip_derivation_is_deterministic_and_collision_free() {
+        // Default enb_id 0x00102 preserves 127.0.0.2 / 127.0.0.3 for backwards compatibility
+        assert_eq!(
+            derive_sim_enb_gtpu_ips(0x00102, None, None),
+            (Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3))
+        );
+        assert_eq!(
+            derive_sim_enb_gtpu_ips(0x00103, None, None),
+            (Ipv4Addr::new(127, 2, 3, 2), Ipv4Addr::new(127, 2, 3, 3))
+        );
+        assert_eq!(
+            derive_sim_enb_gtpu_ips(0x00104, None, None),
+            (Ipv4Addr::new(127, 2, 4, 2), Ipv4Addr::new(127, 2, 4, 3))
+        );
+
+        // Distinct enb_ids must never collide on either MeNB or SgNB loopback IPs
+        let mut seen = std::collections::HashSet::new();
+        for enb_id in [0x00102u32, 0x00103, 0x00104, 0x00000, 0x00201, 0x07FFF] {
+            let (menb, sgnb) = derive_sim_enb_gtpu_ips(enb_id, None, None);
+            assert!(menb.is_loopback(), "MeNB IP {menb} must be loopback");
+            assert!(sgnb.is_loopback(), "SgNB IP {sgnb} must be loopback");
+            assert!(seen.insert(menb), "duplicate MeNB IP {menb} for enb_id={enb_id:#x}");
+            assert!(seen.insert(sgnb), "duplicate SgNB IP {sgnb} for enb_id={enb_id:#x}");
+        }
+
+        // Explicit CLI overrides take precedence
+        assert_eq!(
+            derive_sim_enb_gtpu_ips(
+                0x00102,
+                Some(Ipv4Addr::new(127, 9, 8, 2)),
+                Some(Ipv4Addr::new(127, 9, 8, 3)),
+            ),
+            (Ipv4Addr::new(127, 9, 8, 2), Ipv4Addr::new(127, 9, 8, 3))
+        );
+    }
+
+    #[test]
+    fn run_and_sim_enb_new_cli_flags_parse() {
+        let run_cli = Cli::try_parse_from([
+            "mme-sim",
+            "run",
+            "--heartbeat-interval-ms",
+            "2500",
+            "--max-heartbeat-missed",
+            "3",
+        ])
+        .expect("run heartbeat flags should parse");
+        match run_cli.command {
+            Commands::Run(args) => {
+                assert_eq!(args.heartbeat_interval_ms, Some(2500));
+                assert_eq!(args.max_heartbeat_missed, Some(3));
+            }
+            other => panic!("unexpected command variant: {other:?}"),
+        }
+
+        let sim_cli = Cli::try_parse_from([
+            "mme-sim",
+            "sim-enb",
+            "--enb-id",
+            "259",
+            "--menb-gtpu-ip",
+            "127.10.0.2",
+            "--sgnb-gtpu-ip",
+            "127.10.0.3",
+        ])
+        .expect("sim-enb gtpu ip flags should parse");
+        match sim_cli.command {
+            Commands::SimEnb(args) => {
+                assert_eq!(args.enb_id, 0x00103);
+                assert_eq!(args.menb_gtpu_ip, Some(Ipv4Addr::new(127, 10, 0, 2)));
+                assert_eq!(args.sgnb_gtpu_ip, Some(Ipv4Addr::new(127, 10, 0, 3)));
+            }
+            other => panic!("unexpected command variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tbcd_imsi_matching_handles_odd_and_even_lengths() {
+        // 15-digit IMSI "001010000000001" -> TBCD [0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0xF1]
+        let tbcd_15 = [0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0xF1];
+        assert!(imsi_matches_tbcd("001010000000001", &tbcd_15));
+        assert!(!imsi_matches_tbcd("001010000000002", &tbcd_15));
     }
 }

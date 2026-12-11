@@ -163,27 +163,27 @@ impl HttpResponse {
     }
 }
 
-async fn http_request(
+async fn http_raw_request(
     addr: SocketAddr,
     method: &str,
     path: &str,
-    json_body: Option<&Value>,
+    content_type: Option<&str>,
+    body_bytes: &[u8],
 ) -> HttpResponse {
     let mut stream = TcpStream::connect(addr).await.expect("tcp connect");
-    let body_bytes = json_body
-        .map(|v| serde_json::to_vec(v).expect("encode json"))
-        .unwrap_or_default();
 
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
-    if json_body.is_some() {
-        req.push_str("Content-Type: application/json\r\n");
+    if let Some(ct) = content_type {
+        req.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if !body_bytes.is_empty() || content_type.is_some() {
         req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
     }
     req.push_str("\r\n");
 
     stream.write_all(req.as_bytes()).await.expect("write req");
     if !body_bytes.is_empty() {
-        stream.write_all(&body_bytes).await.expect("write body");
+        stream.write_all(body_bytes).await.expect("write body");
     }
     stream.flush().await.expect("flush");
 
@@ -226,6 +226,19 @@ async fn http_request(
         headers,
         body,
     }
+}
+
+async fn http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    json_body: Option<&Value>,
+) -> HttpResponse {
+    let body_bytes = json_body
+        .map(|v| serde_json::to_vec(v).expect("encode json"))
+        .unwrap_or_default();
+    let ct = json_body.map(|_| "application/json");
+    http_raw_request(addr, method, path, ct, &body_bytes).await
 }
 
 fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
@@ -557,6 +570,15 @@ async fn rest_api_pcap_metrics_webui_traffic_and_ws_events_end_to_end() {
         Some(RateMode::Cbr { bps: 2_500_000 })
     );
 
+    let metrics_while_active = http_request(api_addr, "GET", "/metrics", None).await;
+    assert_eq!(metrics_while_active.status, 200);
+    assert!(
+        metrics_while_active
+            .text()
+            .contains("mme_traffic_flows_active 1"),
+        "expected mme_traffic_flows_active 1 while flow is running"
+    );
+
     let stop_flow = http_request(
         api_addr,
         "DELETE",
@@ -639,7 +661,7 @@ async fn rest_api_pcap_metrics_webui_traffic_and_ws_events_end_to_end() {
         "mme_gtpu_bytes_total{direction=\"dl\"}",
         "mme_gtpu_packets_total{direction=\"ul\"}",
         "mme_gtpu_packets_total{direction=\"dl\"}",
-        "mme_traffic_flows_active 1",
+        "mme_traffic_flows_active 0",
         "mme_pcap_active_sessions 0",
     ] {
         assert!(
@@ -1435,5 +1457,205 @@ async fn phase2_enb_controls_bearer_lifecycle_and_ue_modify_context_end_to_end()
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), api_handle).await;
     let _ = tokio::time::timeout(Duration::from_secs(3), sctp_task).await;
+    gtpu.shutdown().await;
+}
+
+#[tokio::test]
+async fn json_rejection_returns_structured_json_error_envelopes() {
+    let tmp = TempDirGuard::new("json-reject");
+    let cfg = build_test_config(&tmp.path);
+    let gtpu = Arc::new(
+        GtpuUserPlane::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind gtpu"),
+    );
+    let engine = MmeEngine::new(cfg, vec![], Arc::clone(&gtpu)).expect("new engine");
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (api_addr, api_handle) = spawn_api_server(
+        Arc::clone(&engine),
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        true,
+        shutdown_rx,
+    )
+    .await
+    .expect("spawn api server");
+
+    // 1. Data/deserialization error (invalid hex K) -> HTTP 422 + JSON envelope
+    let bad_hex = http_request(
+        api_addr,
+        "PUT",
+        "/api/v1/subscribers/001010000000077",
+        Some(&json!({
+            "auth_algo": "milenage",
+            "k": "zzzz_not_hex",
+            "opc": "e8ed289deba952e4283b54e88e6183ca"
+        })),
+    )
+    .await;
+    assert_eq!(bad_hex.status, 422, "resp={}", bad_hex.text());
+    assert!(
+        bad_hex
+            .headers
+            .get("content-type")
+            .is_some_and(|v| v.contains("application/json")),
+        "expected application/json content-type, got {:?}",
+        bad_hex.headers
+    );
+    let bad_hex_json = bad_hex.json();
+    assert_eq!(bad_hex_json["code"], 422);
+    assert!(
+        bad_hex_json["message"]
+            .as_str()
+            .is_some_and(|m| m.to_ascii_lowercase().contains("invalid hex")),
+        "expected message containing 'invalid hex', got: {bad_hex_json}"
+    );
+    assert!(bad_hex_json["data"].is_null());
+
+    // 2. Syntax error (broken JSON) on POST /api/v1/faults -> HTTP 400 + JSON envelope
+    let broken_json = http_raw_request(
+        api_addr,
+        "POST",
+        "/api/v1/faults",
+        Some("application/json"),
+        b"{broken json",
+    )
+    .await;
+    assert_eq!(broken_json.status, 400, "resp={}", broken_json.text());
+    assert!(
+        broken_json
+            .headers
+            .get("content-type")
+            .is_some_and(|v| v.contains("application/json")),
+        "expected application/json content-type, got {:?}",
+        broken_json.headers
+    );
+    let broken_val = broken_json.json();
+    assert_eq!(broken_val["code"], 400);
+    assert!(
+        broken_val["message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty()),
+        "expected non-empty error message, got: {broken_val}"
+    );
+    assert!(broken_val["data"].is_null());
+
+    // 3. Missing Content-Type: application/json -> HTTP 400 + JSON envelope
+    let missing_ct = http_raw_request(
+        api_addr,
+        "POST",
+        "/api/v1/faults",
+        None,
+        br#"{"id":"x","hook_point":"dl_typed_s1ap","actions":[]}"#,
+    )
+    .await;
+    assert_eq!(missing_ct.status, 400, "resp={}", missing_ct.text());
+    assert!(
+        missing_ct
+            .headers
+            .get("content-type")
+            .is_some_and(|v| v.contains("application/json")),
+        "expected application/json content-type, got {:?}",
+        missing_ct.headers
+    );
+    let missing_ct_val = missing_ct.json();
+    assert_eq!(missing_ct_val["code"], 400);
+    assert!(missing_ct_val["data"].is_null());
+
+    // 4. OptionalApiJson routes also return structured JSON envelopes on syntax (400) & data (422) errors
+    let opt_syntax = http_raw_request(
+        api_addr,
+        "POST",
+        "/api/v1/ues/001010000000099/detach",
+        Some("application/json"),
+        b"{broken json",
+    )
+    .await;
+    assert_eq!(opt_syntax.status, 400, "resp={}", opt_syntax.text());
+    assert!(
+        opt_syntax
+            .headers
+            .get("content-type")
+            .is_some_and(|v| v.contains("application/json")),
+        "unexpected headers: {:?}",
+        opt_syntax.headers
+    );
+    assert_eq!(opt_syntax.json()["code"], 400);
+    assert!(opt_syntax.json()["data"].is_null());
+
+    let opt_data = http_request(
+        api_addr,
+        "POST",
+        "/api/v1/ues/001010000000099/detach",
+        Some(&json!({ "cause": "not_a_u8" })),
+    )
+    .await;
+    assert_eq!(opt_data.status, 422, "resp={}", opt_data.text());
+    assert!(
+        opt_data
+            .headers
+            .get("content-type")
+            .is_some_and(|v| v.contains("application/json")),
+        "unexpected headers: {:?}",
+        opt_data.headers
+    );
+    assert_eq!(opt_data.json()["code"], 422);
+    assert!(opt_data.json()["data"].is_null());
+
+    // 5. XOR subscriber upsert without `opc` succeeds cleanly
+    let put_xor = http_request(
+        api_addr,
+        "PUT",
+        "/api/v1/subscribers/001010000000088",
+        Some(&json!({
+            "auth_algo": "xor",
+            "k": "465b5ce8b199b49faa5f0a2ee238a6bc",
+            "apn": "internet",
+            "ue_ambr_dl": 5_000_000_000u64,
+            "ue_ambr_ul": 1_000_000_000u64,
+            "allow_endc": true
+        })),
+    )
+    .await;
+    assert_eq!(put_xor.status, 200, "resp={}", put_xor.text());
+    let xor_val = put_xor.json();
+    assert_eq!(xor_val["code"], 0);
+    assert_eq!(xor_val["data"]["auth_algo"], "xor");
+    assert!(xor_val["data"]["opc"].is_null());
+
+    // 6. Verify updated reject_endc preset in embedded app.js removes IE 203 and installs via API
+    let ui_js = http_request(api_addr, "GET", "/assets/app.js", None).await;
+    assert_eq!(ui_js.status, 200);
+    let js_text = ui_js.text();
+    assert!(js_text.contains("remove_s1ap_ie"));
+    assert!(js_text.contains("ie_id: 203"));
+    assert!(js_text.contains("syncSubscriberAlgoForm"));
+
+    let install_reject_endc = http_request(
+        api_addr,
+        "POST",
+        "/api/v1/faults",
+        Some(&json!({
+            "id": "preset-reject-endc-mod",
+            "enabled": true,
+            "priority": 100,
+            "hook_point": "dl_typed_s1ap",
+            "matcher": { "s1ap_procedure_code": 50 },
+            "actions": [
+                { "type": "remove_s1ap_ie", "ie_id": 203 },
+                { "type": "replace_s1ap_cause", "cause": { "RadioNetwork": "RadioResourcesNotAvailable" } }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        install_reject_endc.status,
+        200,
+        "resp={}",
+        install_reject_endc.text()
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), api_handle).await;
     gtpu.shutdown().await;
 }

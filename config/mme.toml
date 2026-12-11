@@ -19,7 +19,9 @@ sctp_backend = "userspace_raw"
 # vlan_id = 100
 outbound_streams = 16
 inbound_streams = 16
-heartbeat_interval_ms = 30000
+# Dead-peer detection: lab-friendly 5000 ms x 3 (~15-20s); RFC 4960 WAN default is 30000 x 5
+heartbeat_interval_ms = 5000
+max_heartbeat_missed = 3
 
 [s1_u]
 bind_addr = "0.0.0.0"

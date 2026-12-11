@@ -793,19 +793,49 @@
     $("add-sub-box").classList.toggle("hidden");
   });
 
+  const DEFAULT_SUB_OPC = "e8ed289deba952e4283b54e88e6183ca";
+  let lastMilenageOpc = $("sub-opc") ? $("sub-opc").value : DEFAULT_SUB_OPC;
+
+  function syncSubscriberAlgoForm() {
+    const algoEl = $("sub-algo");
+    const opcEl = $("sub-opc");
+    if (!algoEl || !opcEl) return;
+    if (algoEl.value === "xor") {
+      if (opcEl.value.trim()) {
+        lastMilenageOpc = opcEl.value.trim();
+      }
+      opcEl.value = "";
+      opcEl.disabled = true;
+    } else {
+      opcEl.disabled = false;
+      if (!opcEl.value.trim()) {
+        opcEl.value = lastMilenageOpc || DEFAULT_SUB_OPC;
+      }
+    }
+  }
+
+  if ($("sub-algo")) {
+    $("sub-algo").addEventListener("change", syncSubscriberAlgoForm);
+    syncSubscriberAlgoForm();
+  }
+
   $("btn-submit-sub").addEventListener("click", async () => {
     try {
       const imsi = $("sub-imsi").value.trim();
       if (!imsi) throw new Error(t("toast.imsi_required"));
-      await api("PUT", `/api/v1/subscribers/${encodeURIComponent(imsi)}`, {
-        auth_algo: $("sub-algo").value,
+      const auth_algo = $("sub-algo").value;
+      const payload = {
+        auth_algo,
         k: $("sub-k").value.trim(),
-        opc: $("sub-opc").value.trim() || null,
         apn: $("sub-apn").value.trim(),
         ue_ambr_dl: Number($("sub-ambr-dl").value),
         ue_ambr_ul: Number($("sub-ambr-ul").value),
         allow_endc: $("sub-endc").checked,
-      });
+      };
+      if (auth_algo !== "xor") {
+        payload.opc = $("sub-opc").value.trim() || null;
+      }
+      await api("PUT", `/api/v1/subscribers/${encodeURIComponent(imsi)}`, payload);
       toast(t("toast.subscriber_saved", { imsi }));
       $("add-sub-box").classList.add("hidden");
       refreshAll();
@@ -1085,6 +1115,7 @@
       hook_point: "dl_typed_s1ap",
       matcher: { s1ap_procedure_code: 50 },
       actions: [
+        { type: "remove_s1ap_ie", ie_id: 203 },
         { type: "replace_s1ap_cause", cause: { RadioNetwork: "RadioResourcesNotAvailable" } },
       ],
     },

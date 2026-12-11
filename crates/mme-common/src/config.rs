@@ -160,6 +160,8 @@ pub struct S1MmeConfig {
     pub inbound_streams: u16,
     #[serde(default = "default_heartbeat_interval_ms")]
     pub heartbeat_interval_ms: u64,
+    #[serde(default = "default_max_heartbeat_missed")]
+    pub max_heartbeat_missed: u32,
 }
 
 /// S1-U user-plane GTPv1-U & UE IP pool configuration.
@@ -252,7 +254,11 @@ const fn default_sctp_streams() -> u16 {
 }
 
 const fn default_heartbeat_interval_ms() -> u64 {
-    30_000
+    5_000
+}
+
+const fn default_max_heartbeat_missed() -> u32 {
+    3
 }
 
 const fn default_gtpu_port() -> u16 {
@@ -330,6 +336,12 @@ impl MmeConfig {
             return Err(CommonError::ConfigValidation {
                 field: "s1_mme.outbound_streams / inbound_streams".to_string(),
                 reason: "SCTP stream counts must be at least 1".to_string(),
+            });
+        }
+        if self.s1_mme.max_heartbeat_missed == 0 {
+            return Err(CommonError::ConfigValidation {
+                field: "s1_mme.max_heartbeat_missed".to_string(),
+                reason: "max_heartbeat_missed must be at least 1".to_string(),
             });
         }
         if let Some(vlan_id) = self.s1_mme.vlan_id {
@@ -495,10 +507,29 @@ file = "config/subscribers.csv"
         let cfg = MmeConfig::from_toml_str(SAMPLE_TOML).expect("valid config");
         assert_eq!(cfg.mme.plmn, PlmnId::parse("001", "01").unwrap());
         assert_eq!(cfg.s1_mme.sctp_backend, SctpBackend::Memory);
+        assert_eq!(cfg.s1_mme.heartbeat_interval_ms, 5_000);
+        assert_eq!(cfg.s1_mme.max_heartbeat_missed, 3);
         let cidr = cfg.ue_ipv4_cidr().unwrap();
         assert_eq!(cidr.usable_host_count(), 65534);
         assert!(cidr.contains(Ipv4Addr::new(10, 45, 1, 2)));
         assert!(!cidr.contains(Ipv4Addr::new(10, 46, 0, 1)));
+    }
+
+    #[test]
+    fn reject_zero_max_heartbeat_missed() {
+        let bad_hb = SAMPLE_TOML.replace(
+            "sctp_backend = \"memory\"",
+            "sctp_backend = \"memory\"\nmax_heartbeat_missed = 0",
+        );
+        assert!(MmeConfig::from_toml_str(&bad_hb).is_err());
+
+        let custom_hb = SAMPLE_TOML.replace(
+            "sctp_backend = \"memory\"",
+            "sctp_backend = \"memory\"\nheartbeat_interval_ms = 10000\nmax_heartbeat_missed = 5",
+        );
+        let cfg = MmeConfig::from_toml_str(&custom_hb).expect("valid custom heartbeat config");
+        assert_eq!(cfg.s1_mme.heartbeat_interval_ms, 10_000);
+        assert_eq!(cfg.s1_mme.max_heartbeat_missed, 5);
     }
 
     #[test]
