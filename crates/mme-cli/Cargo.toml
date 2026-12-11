@@ -10,21 +10,23 @@ name = "mme-sim"
 path = "src/main.rs"
 
 [dependencies]
+bytes = { workspace = true }
 clap = { workspace = true }
+hex = { workspace = true }
 mme-api = { workspace = true }
 mme-common = { workspace = true }
 mme-core = { workspace = true }
-mme-sim-enb = { workspace = true }
-thiserror = { workspace = true }
-tokio = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-
-[dev-dependencies]
 mme-crypto = { workspace = true }
 mme-fault = { workspace = true }
 mme-gtpu = { workspace = true }
 mme-nas = { workspace = true }
 mme-pcap = { workspace = true }
 mme-s1ap = { workspace = true }
+mme-sim-enb = { workspace = true }
 mme-transport = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

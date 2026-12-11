@@ -131,6 +131,19 @@ impl MmeEngine {
             PcapGtpuMode::from(config.pcap.gtpu_mode),
             100,
         ));
+        let pcap_for_gtpu = Arc::clone(&pcap);
+        gtpu.set_pcap_mirror(Some(Arc::new(move |src, dst, payload, is_control| {
+            if let (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) = (src.ip(), dst.ip()) {
+                pcap_for_gtpu.record_gtpu(
+                    src_ip,
+                    src.port(),
+                    dst_ip,
+                    dst.port(),
+                    payload,
+                    is_control,
+                );
+            }
+        })));
         let (events_tx, _) = broadcast::channel(EVENT_BUS_CAPACITY);
 
         Ok(Arc::new(Self {
@@ -4122,5 +4135,226 @@ fn nas_msg_type_name(msg_type: u8) -> &'static str {
         emm_msg_type::SECURITY_MODE_REJECT => "SecurityModeReject",
         emm_msg_type::EMM_STATUS => "EmmStatus",
         _ => "NAS",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use mme_common::{Ebi, Imsi, MmeConfig, Qci, Teid};
+    use mme_gtpu::{
+        build_ipv4_icmp_echo_request, GtpuPacket, GtpuUserPlane, TunnelEntry, UserPlaneMode,
+    };
+    use tokio::net::UdpSocket;
+
+    use super::MmeEngine;
+
+    fn make_engine_config(pcap_dir: &std::path::Path, gtpu_mode: &str) -> MmeConfig {
+        let toml = format!(
+            r#"
+[mme]
+name = "mme-gtpu-pcap-test"
+plmn = {{ mcc = "001", mnc = "01" }}
+mmegi = 32768
+mmec = 1
+relative_capacity = 255
+supported_tacs = [1]
+
+[s1_mme]
+bind_addr = "127.0.0.1"
+port = 36412
+sctp_backend = "memory"
+
+[s1_u]
+bind_addr = "127.0.0.1"
+port = 2152
+ue_ipv4_cidr = "10.45.0.0/24"
+dns_primary = "8.8.8.8"
+dns_secondary = "1.1.1.1"
+mtu = 1400
+enable_tun = false
+
+[security]
+ciphering_order = ["EEA2", "EEA0"]
+integrity_order = ["EIA2", "EIA0"]
+
+[api]
+bind_addr = "127.0.0.1:8080"
+enable_web_ui = false
+
+[pcap]
+enabled = true
+output_dir = "{}"
+gtpu_mode = "{}"
+
+[subscribers]
+file = "config/subscribers.csv"
+"#,
+            pcap_dir.display().to_string().replace('\\', "\\\\"),
+            gtpu_mode
+        );
+        MmeConfig::from_toml_str(&toml).expect("valid config")
+    }
+
+    #[tokio::test]
+    async fn gtpu_pcap_mirror_records_control_and_gpdu_packets() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mme-engine-gtpu-pcap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        // 1. ControlOnly (config gtpu_mode = "headers_only"): records Echo Req/Resp (2 control pkts), drops G-PDU
+        {
+            let gtpu = Arc::new(
+                GtpuUserPlane::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                    .await
+                    .expect("bind gtpu"),
+            );
+            let gtpu_addr = gtpu.local_addr().expect("gtpu local_addr");
+            let engine = MmeEngine::new(
+                make_engine_config(&tmp_dir, "headers_only"),
+                vec![],
+                Arc::clone(&gtpu),
+            )
+            .expect("new engine");
+
+            let session = engine
+                .pcap()
+                .start_session("s1u_control_only")
+                .expect("start pcap");
+
+            let peer = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind peer");
+            let peer_addr = peer.local_addr().expect("peer addr");
+
+            // Install tunnel so G-PDU ICMP Echo is processed & replied to
+            let ul_teid = Teid(0x0000_0101);
+            gtpu.tunnels()
+                .create_tunnel(TunnelEntry::new(
+                    ul_teid,
+                    peer_addr,
+                    Teid(0x0000_0202),
+                    IpAddr::V4(Ipv4Addr::new(10, 45, 0, 2)),
+                    Imsi::new("001010000000001").expect("imsi"),
+                    Ebi::DEFAULT,
+                    Qci::DEFAULT_INTERNET,
+                    UserPlaneMode::BuiltinGenerator,
+                ))
+                .expect("create tunnel");
+
+            // Send GTP-U Echo Request (control) and receive Echo Response (control)
+            let echo_req = GtpuPacket::echo_request(1).encode();
+            peer.send_to(&echo_req, gtpu_addr).await.expect("send echo");
+            let mut buf = [0u8; 2048];
+            let _ = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .expect("echo resp timeout")
+                .expect("echo resp recv");
+
+            // Send GTP-U G-PDU (user-plane data) -> should be filtered out in ControlOnly
+            let icmp_req = build_ipv4_icmp_echo_request(
+                Ipv4Addr::new(10, 45, 0, 2),
+                Ipv4Addr::new(8, 8, 8, 8),
+                1,
+                1,
+                b"ping",
+            )
+            .expect("build icmp");
+            let gpdu = GtpuPacket::g_pdu(ul_teid, icmp_req).encode();
+            peer.send_to(&gpdu, gtpu_addr).await.expect("send gpdu");
+            let _ = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .expect("icmp reply timeout")
+                .expect("icmp reply recv");
+
+            let stats = engine
+                .pcap()
+                .stop_session(&session.id)
+                .await
+                .expect("stop pcap");
+            assert_eq!(
+                stats.gtpu_packets, 2,
+                "ControlOnly mode must record Echo Request + Echo Response (2) and filter G-PDUs"
+            );
+            gtpu.shutdown().await;
+        }
+
+        // 2. Full (config gtpu_mode = "full" -> PcapGtpuMode::All): records Echo Req/Resp + G-PDU Req/Resp (4 pkts)
+        {
+            let gtpu = Arc::new(
+                GtpuUserPlane::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                    .await
+                    .expect("bind gtpu"),
+            );
+            let gtpu_addr = gtpu.local_addr().expect("gtpu local_addr");
+            let engine = MmeEngine::new(
+                make_engine_config(&tmp_dir, "full"),
+                vec![],
+                Arc::clone(&gtpu),
+            )
+            .expect("new engine");
+
+            let session = engine.pcap().start_session("s1u_full").expect("start pcap");
+
+            let peer = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind peer");
+            let peer_addr = peer.local_addr().expect("peer addr");
+
+            let ul_teid = Teid(0x0000_0303);
+            gtpu.tunnels()
+                .create_tunnel(TunnelEntry::new(
+                    ul_teid,
+                    peer_addr,
+                    Teid(0x0000_0404),
+                    IpAddr::V4(Ipv4Addr::new(10, 45, 0, 3)),
+                    Imsi::new("001010000000002").expect("imsi"),
+                    Ebi::DEFAULT,
+                    Qci::DEFAULT_INTERNET,
+                    UserPlaneMode::BuiltinGenerator,
+                ))
+                .expect("create tunnel");
+
+            let echo_req = GtpuPacket::echo_request(2).encode();
+            peer.send_to(&echo_req, gtpu_addr).await.expect("send echo");
+            let mut buf = [0u8; 2048];
+            let _ = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .expect("echo resp timeout")
+                .expect("echo resp recv");
+
+            let icmp_req = build_ipv4_icmp_echo_request(
+                Ipv4Addr::new(10, 45, 0, 3),
+                Ipv4Addr::new(8, 8, 8, 8),
+                2,
+                1,
+                b"ping-full",
+            )
+            .expect("build icmp");
+            let gpdu = GtpuPacket::g_pdu(ul_teid, icmp_req).encode();
+            peer.send_to(&gpdu, gtpu_addr).await.expect("send gpdu");
+            let _ = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .expect("icmp reply timeout")
+                .expect("icmp reply recv");
+
+            let stats = engine
+                .pcap()
+                .stop_session(&session.id)
+                .await
+                .expect("stop pcap");
+            assert_eq!(
+                stats.gtpu_packets, 4,
+                "Full mode must record Echo Req + Echo Resp + UL G-PDU + DL G-PDU (4)"
+            );
+            gtpu.shutdown().await;
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

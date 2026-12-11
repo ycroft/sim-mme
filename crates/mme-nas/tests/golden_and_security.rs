@@ -573,7 +573,7 @@ fn attach_accept_with_default_bearer_pco_dns_mtu_and_restrict_dcnr() {
         assert!(nfs.has_octet2);
         assert_eq!(
             nfs.to_bytes(),
-            vec![0x00, if restrict_dcnr { 0x01 } else { 0x00 }]
+            vec![0x00, if restrict_dcnr { 0x20 } else { 0x00 }]
         );
 
         let decoded_esm = acc.decode_esm().unwrap();
@@ -676,7 +676,7 @@ fn dedicated_bearer_tau_auth_failure_and_remaining_messages_roundtrip() {
 
     let tau_acc = EmmMessage::TrackingAreaUpdateAccept(TrackingAreaUpdateAccept {
         eps_update_result: EpsUpdateResult::TaUpdated,
-        t3412: Some(GprsTimer::from_minutes(54)),
+        t3412: Some(GprsTimer::from_decihours(9)),
         guti: Some(EpsMobileIdentity::Guti(guti)),
         tai_list: Some(TaiList::consecutive(plmn, 1, 4)),
         eps_bearer_context_status: Some(0x0020),

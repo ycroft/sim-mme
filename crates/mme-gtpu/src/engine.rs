@@ -1,12 +1,12 @@
 //! Built-in high-performance GTPv1-U S1-U user-plane engine, traffic flow generator,
 //! ICMP Echo auto-responder, `"MMET"` probe statistics tracker, and EN-DC End Marker switcher.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
 use dashmap::DashMap;
 use mme_common::Teid;
@@ -25,7 +25,18 @@ use crate::packet::{
     GTPU_MANDATORY_HEADER_LEN, ICMP_ECHO_HEADER_LEN, ICMP_TYPE_ECHO_REPLY, ICMP_TYPE_ECHO_REQUEST,
     IPV4_HEADER_LEN, IP_PROTO_ICMP, IP_PROTO_UDP, MMET_HEADER_LEN, MMET_MAGIC, UDP_HEADER_LEN,
 };
-use crate::tunnel::{TunnelEntry, TunnelTable};
+use crate::tunnel::{TunnelEntry, TunnelTable, UserPlaneMode};
+
+/// Zero-coupling callback invoked to mirror raw GTPv1-U packets to an external PCAPNG capture sink.
+///
+/// Arguments: `(src_addr, dst_addr, raw_gtpu_bytes, is_control_gtpu)`.
+/// - `is_control_gtpu == true`: GTP-U control/path messages (`EchoRequest`, `EchoResponse`,
+///   `EndMarker`, `ErrorIndication`).
+/// - `is_control_gtpu == false`: GTP-U user-plane data (`G-PDU`).
+pub type GtpuPcapMirrorFn = Arc<dyn Fn(SocketAddr, SocketAddr, &[u8], bool) + Send + Sync>;
+
+/// Minimum IPv6 header length in bytes (RFC 8200).
+const IPV6_HEADER_LEN: usize = 40;
 
 /// Maximum inner L4 payload size accepted by traffic flow configurations.
 pub const MAX_FLOW_PAYLOAD_SIZE: usize = 65_000;
@@ -271,6 +282,7 @@ impl FlowRuntime {
 /// Shared interior state accessed by RX loop, TX workers, and public API methods.
 struct UserPlaneInner {
     socket: Arc<UdpSocket>,
+    local_addr: SocketAddr,
     tunnels: Arc<TunnelTable>,
     flows: DashMap<u32, Arc<FlowRuntime>>,
     epoch: Instant,
@@ -280,9 +292,58 @@ struct UserPlaneInner {
     end_markers_received: AtomicU64,
     unknown_teid_packets: AtomicU64,
     uplink_sink: Mutex<Option<mpsc::Sender<UplinkPacket>>>,
+    tun_uplink_tx: ArcSwapOption<mpsc::Sender<Bytes>>,
     error_indication_sink: Mutex<Option<mpsc::Sender<ErrorIndicationEvent>>>,
+    pcap_mirror: ArcSwapOption<GtpuPcapMirrorFn>,
     shutdown_flag: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
+}
+
+impl UserPlaneInner {
+    /// Lock-free fast-path S1-U PCAP mirror invocation (zero allocation when no mirror is installed).
+    #[inline]
+    fn mirror_packet(
+        &self,
+        src_addr: SocketAddr,
+        dst_addr: SocketAddr,
+        raw_gtpu: &[u8],
+        is_control: bool,
+    ) {
+        let guard = self.pcap_mirror.load();
+        if let Some(ref mirror) = *guard {
+            mirror(src_addr, dst_addr, raw_gtpu, is_control);
+        }
+    }
+}
+
+#[inline]
+const fn is_control_gtpu_type(msg_type: GtpuMessageType) -> bool {
+    matches!(
+        msg_type,
+        GtpuMessageType::EchoRequest
+            | GtpuMessageType::EchoResponse
+            | GtpuMessageType::ErrorIndication
+            | GtpuMessageType::EndMarker
+    )
+}
+
+/// Extracts the destination IPv4 or IPv6 address from a raw Layer-3 IP packet.
+#[inline]
+fn extract_inner_dst_ip(ip_packet: &[u8]) -> Option<IpAddr> {
+    let first = *ip_packet.first()?;
+    match first >> 4 {
+        4 if ip_packet.len() >= IPV4_HEADER_LEN => Some(IpAddr::V4(Ipv4Addr::new(
+            ip_packet[16],
+            ip_packet[17],
+            ip_packet[18],
+            ip_packet[19],
+        ))),
+        6 if ip_packet.len() >= IPV6_HEADER_LEN => {
+            let octets: [u8; 16] = ip_packet[24..40].try_into().ok()?;
+            Some(IpAddr::V6(Ipv6Addr::from(octets)))
+        }
+        _ => None,
+    }
 }
 
 /// Asynchronous GTPv1-U S1-U user-plane engine with built-in traffic generator,
@@ -304,10 +365,12 @@ impl GtpuUserPlane {
         tunnels: Arc<TunnelTable>,
     ) -> Result<Self, GtpuError> {
         let socket = Arc::new(create_udp_socket(addr)?);
+        let local_addr = socket.local_addr()?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let inner = Arc::new(UserPlaneInner {
             socket,
+            local_addr,
             tunnels,
             flows: DashMap::new(),
             epoch: Instant::now(),
@@ -317,7 +380,9 @@ impl GtpuUserPlane {
             end_markers_received: AtomicU64::new(0),
             unknown_teid_packets: AtomicU64::new(0),
             uplink_sink: Mutex::new(None),
+            tun_uplink_tx: ArcSwapOption::empty(),
             error_indication_sink: Mutex::new(None),
+            pcap_mirror: ArcSwapOption::empty(),
             shutdown_flag: AtomicBool::new(false),
             shutdown_tx,
         });
@@ -396,6 +461,72 @@ impl GtpuUserPlane {
         *guard = sender;
     }
 
+    /// Installs, replaces, or clears an optional zero-coupling S1-U PCAPNG mirror callback.
+    ///
+    /// Stored behind a lock-free [`ArcSwapOption`] so the user-plane hot path incurs zero
+    /// contention and zero allocations when `None`.
+    pub fn set_pcap_mirror(&self, mirror: Option<GtpuPcapMirrorFn>) {
+        self.inner.pcap_mirror.store(mirror.map(Arc::new));
+    }
+
+    /// Spawns a Mode B Virtual NIC / TUN bridge task attached to this user-plane instance.
+    ///
+    /// - **Uplink**: Registers `tun_tx` so decapsulated inner IPv4/IPv6 packets arriving on
+    ///   tunnels with `mode == UserPlaneMode::VirtualNic | UserPlaneMode::Hybrid` are forwarded
+    ///   out to `tun_tx`.
+    /// - **Downlink**: Continuously reads raw IPv4/IPv6 packets from `tun_rx`, extracts the
+    ///   destination IP address (bytes `[16..20]` for IPv4 or `[24..40]` for IPv6), and
+    ///   encapsulates them into GTP-U `G-PDU` frames via the tunnel table.
+    ///
+    /// The spawned task exits cleanly when `tun_rx` closes or [`Self::shutdown`] is invoked.
+    pub fn spawn_tun_bridge(
+        &self,
+        mut tun_rx: mpsc::Receiver<Bytes>,
+        tun_tx: mpsc::Sender<Bytes>,
+    ) -> JoinHandle<()> {
+        self.inner.tun_uplink_tx.store(Some(Arc::new(tun_tx)));
+        let inner = Arc::clone(&self.inner);
+        let mut shutdown_rx = self.inner.shutdown_tx.subscribe();
+
+        tokio::spawn(async move {
+            loop {
+                let pkt = tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    maybe_pkt = tun_rx.recv() => {
+                        match maybe_pkt {
+                            Some(pkt) => pkt,
+                            None => break,
+                        }
+                    }
+                };
+
+                let Some(dst_ip) = extract_inner_dst_ip(&pkt) else {
+                    trace!(
+                        len = pkt.len(),
+                        "dropping malformed or unsupported L3 packet from TUN bridge"
+                    );
+                    continue;
+                };
+
+                if let Err(err) = send_downlink_ip_inner(&inner, dst_ip, &pkt).await {
+                    trace!(
+                        dst_ip = %dst_ip,
+                        error = %err,
+                        "TUN bridge downlink packet not forwarded"
+                    );
+                }
+            }
+
+            inner.tun_uplink_tx.store(None);
+        })
+    }
+
     /// Encodes and transmits an arbitrary [`GtpuPacket`] to `peer`.
     pub async fn send_packet(
         &self,
@@ -404,6 +535,9 @@ impl GtpuUserPlane {
     ) -> Result<usize, GtpuError> {
         let wire = packet.encode();
         let sent = self.inner.socket.send_to(&wire, peer).await?;
+        let is_control = is_control_gtpu_type(packet.header.msg_type);
+        self.inner
+            .mirror_packet(self.inner.local_addr, peer, &wire, is_control);
         Ok(sent)
     }
 
@@ -424,21 +558,7 @@ impl GtpuUserPlane {
         ue_ip: IpAddr,
         inner_ip_packet: &[u8],
     ) -> Result<usize, GtpuError> {
-        let entry = self
-            .inner
-            .tunnels
-            .lookup_by_ue_ip(ue_ip)
-            .ok_or(GtpuError::TunnelNotFound { ul_teid: 0 })?;
-
-        let mut buf = vec![0u8; GTPU_MANDATORY_HEADER_LEN + inner_ip_packet.len()];
-        let len = encode_g_pdu_into(entry.peer_dl_teid, inner_ip_packet, &mut buf)?;
-        let sent = self
-            .inner
-            .socket
-            .send_to(&buf[..len], entry.peer_dl_addr)
-            .await?;
-        entry.counters.record_dl(inner_ip_packet.len() as u64);
-        Ok(sent)
+        send_downlink_ip_inner(&self.inner, ue_ip, inner_ip_packet).await
     }
 
     /// Starts a new built-in downlink traffic generator flow targeting `cfg.target_ul_teid`.
@@ -555,6 +675,8 @@ impl GtpuUserPlane {
             let em_wire = GtpuPacket::end_marker(old_dl_teid).encode();
             for _ in 0..end_marker_count {
                 self.inner.socket.send_to(&em_wire, old_addr).await?;
+                self.inner
+                    .mirror_packet(self.inner.local_addr, old_addr, &em_wire, true);
             }
             new_entry
                 .counters
@@ -628,6 +750,27 @@ fn create_udp_socket(addr: SocketAddr) -> Result<UdpSocket, GtpuError> {
     sock.bind(&SockAddr::from(addr))?;
     let std_sock: std::net::UdpSocket = sock.into();
     Ok(UdpSocket::from_std(std_sock)?)
+}
+
+async fn send_downlink_ip_inner(
+    inner: &UserPlaneInner,
+    ue_ip: IpAddr,
+    inner_ip_packet: &[u8],
+) -> Result<usize, GtpuError> {
+    let entry = inner
+        .tunnels
+        .lookup_by_ue_ip(ue_ip)
+        .ok_or(GtpuError::TunnelNotFound { ul_teid: 0 })?;
+
+    let mut buf = vec![0u8; GTPU_MANDATORY_HEADER_LEN + inner_ip_packet.len()];
+    let len = encode_g_pdu_into(entry.peer_dl_teid, inner_ip_packet, &mut buf)?;
+    let sent = inner
+        .socket
+        .send_to(&buf[..len], entry.peer_dl_addr)
+        .await?;
+    inner.mirror_packet(inner.local_addr, entry.peer_dl_addr, &buf[..len], false);
+    entry.counters.record_dl(inner_ip_packet.len() as u64);
+    Ok(sent)
 }
 
 fn validate_flow_config(cfg: &TrafficFlowConfig) -> Result<(), GtpuError> {
@@ -710,18 +853,26 @@ async fn run_rx_loop(inner: Arc<UserPlaneInner>, mut shutdown_rx: watch::Receive
 
         match packet.header.msg_type {
             GtpuMessageType::EchoRequest => {
+                inner.mirror_packet(peer_addr, inner.local_addr, datagram, true);
                 inner.echo_requests_received.fetch_add(1, Ordering::Relaxed);
                 let seq = packet.header.sequence_number.unwrap_or(0);
                 let recovery = inner.recovery_counter.load(Ordering::Relaxed);
                 let resp = GtpuPacket::echo_response(seq, recovery).encode();
-                if let Err(err) = inner.socket.send_to(&resp, peer_addr).await {
-                    warn!(peer = %peer_addr, error = %err, "failed to send GTP-U Echo Response");
+                match inner.socket.send_to(&resp, peer_addr).await {
+                    Ok(_) => {
+                        inner.mirror_packet(inner.local_addr, peer_addr, &resp, true);
+                    }
+                    Err(err) => {
+                        warn!(peer = %peer_addr, error = %err, "failed to send GTP-U Echo Response");
+                    }
                 }
             }
             GtpuMessageType::EchoResponse => {
+                inner.mirror_packet(peer_addr, inner.local_addr, datagram, true);
                 trace!(peer = %peer_addr, seq = ?packet.header.sequence_number, "received GTP-U Echo Response");
             }
             GtpuMessageType::ErrorIndication => {
+                inner.mirror_packet(peer_addr, inner.local_addr, datagram, true);
                 inner
                     .error_indications_received
                     .fetch_add(1, Ordering::Relaxed);
@@ -751,10 +902,12 @@ async fn run_rx_loop(inner: Arc<UserPlaneInner>, mut shutdown_rx: watch::Receive
                 }
             }
             GtpuMessageType::EndMarker => {
+                inner.mirror_packet(peer_addr, inner.local_addr, datagram, true);
                 inner.end_markers_received.fetch_add(1, Ordering::Relaxed);
                 debug!(peer = %peer_addr, teid = %packet.header.teid, "received GTP-U End Marker");
             }
             GtpuMessageType::GPdu => {
+                inner.mirror_packet(peer_addr, inner.local_addr, datagram, false);
                 handle_uplink_gpdu(&inner, peer_addr, packet).await;
             }
             GtpuMessageType::Unknown(other) => {
@@ -779,103 +932,132 @@ async fn handle_uplink_gpdu(
     let payload_len = packet.payload.len() as u64;
     tunnel.counters.record_ul(payload_len);
 
-    // Inspect inner IPv4 packet for ICMP Echo auto-reply and MMET probe statistics.
-    if let Ok((ipv4, _l4)) = parse_ipv4_header(&packet.payload) {
-        match ipv4.protocol {
-            IP_PROTO_ICMP => {
-                if let Ok(icmp) = parse_ipv4_icmp_echo(&packet.payload) {
-                    if icmp.icmp_type == ICMP_TYPE_ECHO_REQUEST && icmp.code == 0 {
-                        // Auto-reply ICMP Echo Reply back down the tunnel to the peer.
-                        if let Ok(reply_inner) = build_ipv4_icmp_echo_reply(
-                            icmp.ipv4.dst_ip,
-                            icmp.ipv4.src_ip,
-                            icmp.identifier,
-                            icmp.sequence,
-                            icmp.payload,
-                        ) {
-                            let reply_gtpu =
-                                GtpuPacket::g_pdu(tunnel.peer_dl_teid, reply_inner).encode();
-                            if inner
-                                .socket
-                                .send_to(&reply_gtpu, tunnel.peer_dl_addr)
-                                .await
-                                .is_ok()
-                            {
-                                tunnel
-                                    .counters
-                                    .record_dl((reply_gtpu.len() - GTPU_MANDATORY_HEADER_LEN) as u64);
+    // Inspect inner IPv4 packet for built-in ICMP Echo auto-reply, MMET probe statistics,
+    // and optional UDP loopback (Mode A BuiltinGenerator and Hybrid tunnels).
+    if matches!(
+        tunnel.mode,
+        UserPlaneMode::BuiltinGenerator | UserPlaneMode::Hybrid
+    ) {
+        if let Ok((ipv4, _l4)) = parse_ipv4_header(&packet.payload) {
+            match ipv4.protocol {
+                IP_PROTO_ICMP => {
+                    if let Ok(icmp) = parse_ipv4_icmp_echo(&packet.payload) {
+                        if icmp.icmp_type == ICMP_TYPE_ECHO_REQUEST && icmp.code == 0 {
+                            // Auto-reply ICMP Echo Reply back down the tunnel to the peer.
+                            if let Ok(reply_inner) = build_ipv4_icmp_echo_reply(
+                                icmp.ipv4.dst_ip,
+                                icmp.ipv4.src_ip,
+                                icmp.identifier,
+                                icmp.sequence,
+                                icmp.payload,
+                            ) {
+                                let reply_gtpu =
+                                    GtpuPacket::g_pdu(tunnel.peer_dl_teid, reply_inner).encode();
+                                if inner
+                                    .socket
+                                    .send_to(&reply_gtpu, tunnel.peer_dl_addr)
+                                    .await
+                                    .is_ok()
+                                {
+                                    inner.mirror_packet(
+                                        inner.local_addr,
+                                        tunnel.peer_dl_addr,
+                                        &reply_gtpu,
+                                        false,
+                                    );
+                                    tunnel.counters.record_dl(
+                                        (reply_gtpu.len() - GTPU_MANDATORY_HEADER_LEN) as u64,
+                                    );
+                                }
                             }
-                        }
-                    } else if icmp.icmp_type == ICMP_TYPE_ECHO_REPLY
-                        && icmp.code == 0
-                        && icmp.payload.len() >= MMET_HEADER_LEN
-                    {
-                        if let Ok(probe) = MmetProbeHeader::decode(icmp.payload) {
-                            record_probe_rx(inner, probe, payload_len);
+                        } else if icmp.icmp_type == ICMP_TYPE_ECHO_REPLY
+                            && icmp.code == 0
+                            && icmp.payload.len() >= MMET_HEADER_LEN
+                        {
+                            if let Ok(probe) = MmetProbeHeader::decode(icmp.payload) {
+                                record_probe_rx(inner, probe, payload_len);
+                            }
                         }
                     }
                 }
-            }
-            IP_PROTO_UDP => {
-                if let Ok(udp) = parse_ipv4_udp_packet(&packet.payload) {
-                    if udp.payload.len() >= MMET_HEADER_LEN
-                        && u32::from_be_bytes([
-                            udp.payload[0],
-                            udp.payload[1],
-                            udp.payload[2],
-                            udp.payload[3],
-                        ]) == MMET_MAGIC
-                    {
-                        if let Ok(probe) = MmetProbeHeader::decode(udp.payload) {
-                            record_probe_rx(inner, probe, payload_len);
-                        }
-                    } else {
-                        // Optional loopback for non-MMET UE-originated UDP packets when enabled on a flow.
-                        let should_loopback = inner.flows.iter().any(|f| {
-                            f.config.target_ul_teid == ul_teid
-                                && f.config.echo_loopback
-                                && f.running.load(Ordering::Relaxed)
-                        });
-                        if should_loopback {
-                            let mut echo_buf =
-                                vec![0u8; GTPU_MANDATORY_HEADER_LEN + packet.payload.len()];
-                            if let Ok(inner_len) = write_ipv4_udp_packet_into(
-                                udp.ipv4.dst_ip,
-                                udp.ipv4.src_ip,
-                                tunnel.dscp,
-                                udp.ipv4.identification.wrapping_add(1),
-                                udp.dst_port,
-                                udp.src_port,
-                                udp.payload,
-                                &mut echo_buf[GTPU_MANDATORY_HEADER_LEN..],
-                            ) {
-                                if write_g_pdu_header(
-                                    tunnel.peer_dl_teid,
-                                    inner_len,
-                                    &mut echo_buf[..GTPU_MANDATORY_HEADER_LEN],
-                                )
-                                .is_ok()
-                                {
-                                    let total = GTPU_MANDATORY_HEADER_LEN + inner_len;
-                                    if inner
-                                        .socket
-                                        .send_to(&echo_buf[..total], tunnel.peer_dl_addr)
-                                        .await
-                                        .is_ok()
+                IP_PROTO_UDP => {
+                    if let Ok(udp) = parse_ipv4_udp_packet(&packet.payload) {
+                        if udp.payload.len() >= MMET_HEADER_LEN
+                            && u32::from_be_bytes([
+                                udp.payload[0],
+                                udp.payload[1],
+                                udp.payload[2],
+                                udp.payload[3],
+                            ]) == MMET_MAGIC
+                        {
+                            if let Ok(probe) = MmetProbeHeader::decode(udp.payload) {
+                                record_probe_rx(inner, probe, payload_len);
+                            }
+                        } else {
+                            // Optional loopback for non-MMET UE-originated UDP packets when enabled on a flow.
+                            let should_loopback = inner.flows.iter().any(|f| {
+                                f.config.target_ul_teid == ul_teid
+                                    && f.config.echo_loopback
+                                    && f.running.load(Ordering::Relaxed)
+                            });
+                            if should_loopback {
+                                let mut echo_buf =
+                                    vec![0u8; GTPU_MANDATORY_HEADER_LEN + packet.payload.len()];
+                                if let Ok(inner_len) = write_ipv4_udp_packet_into(
+                                    udp.ipv4.dst_ip,
+                                    udp.ipv4.src_ip,
+                                    tunnel.dscp,
+                                    udp.ipv4.identification.wrapping_add(1),
+                                    udp.dst_port,
+                                    udp.src_port,
+                                    udp.payload,
+                                    &mut echo_buf[GTPU_MANDATORY_HEADER_LEN..],
+                                ) {
+                                    if write_g_pdu_header(
+                                        tunnel.peer_dl_teid,
+                                        inner_len,
+                                        &mut echo_buf[..GTPU_MANDATORY_HEADER_LEN],
+                                    )
+                                    .is_ok()
                                     {
-                                        tunnel.counters.record_dl(inner_len as u64);
+                                        let total = GTPU_MANDATORY_HEADER_LEN + inner_len;
+                                        if inner
+                                            .socket
+                                            .send_to(&echo_buf[..total], tunnel.peer_dl_addr)
+                                            .await
+                                            .is_ok()
+                                        {
+                                            inner.mirror_packet(
+                                                inner.local_addr,
+                                                tunnel.peer_dl_addr,
+                                                &echo_buf[..total],
+                                                false,
+                                            );
+                                            tunnel.counters.record_dl(inner_len as u64);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 
-    // Forward decapsulated uplink IP packet to optional external sink (VirtualNic / Hybrid).
+    // Forward decapsulated uplink IPv4/IPv6 packets for Mode B / Hybrid bearers to active TUN bridge.
+    if matches!(
+        tunnel.mode,
+        UserPlaneMode::VirtualNic | UserPlaneMode::Hybrid
+    ) {
+        let tun_guard = inner.tun_uplink_tx.load();
+        if let Some(ref tun_tx) = *tun_guard {
+            let _ = tun_tx.try_send(packet.payload.clone());
+        }
+    }
+
+    // Forward decapsulated uplink IP packet to optional external sink (backwards-compatible tap).
     let sink = inner
         .uplink_sink
         .lock()
@@ -1168,6 +1350,12 @@ async fn send_one_flow_packet(
         .await
     {
         Ok(_) => {
+            inner.mirror_packet(
+                inner.local_addr,
+                tunnel.peer_dl_addr,
+                &pkt_buf[..total_len],
+                false,
+            );
             tunnel.counters.record_dl(inner_len as u64);
             flow.tx_packets.fetch_add(1, Ordering::Relaxed);
             flow.tx_bytes.fetch_add(inner_len as u64, Ordering::Relaxed);
@@ -1563,5 +1751,305 @@ mod tests {
         assert!(stats.tx_packets > 0);
 
         up.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pcap_mirror_captures_echo_end_marker_and_gpdu_with_exact_addrs() {
+        #[derive(Debug, Clone)]
+        struct MirroredFrame {
+            src: SocketAddr,
+            dst: SocketAddr,
+            msg_type: GtpuMessageType,
+            is_control: bool,
+        }
+
+        let up = GtpuUserPlane::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind GtpuUserPlane");
+        let up_addr = up.local_addr().expect("local addr");
+
+        let peer1 = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind peer1");
+        let peer1_addr = peer1.local_addr().expect("peer1 addr");
+
+        let peer2 = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind peer2");
+        let peer2_addr = peer2.local_addr().expect("peer2 addr");
+
+        let captured: Arc<Mutex<Vec<MirroredFrame>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        let mirror: GtpuPcapMirrorFn = Arc::new(move |src, dst, raw, is_control| {
+            let decoded = GtpuPacket::decode(raw).expect("mirrored raw bytes are valid GTP-U");
+            let mut guard = captured_clone
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.push(MirroredFrame {
+                src,
+                dst,
+                msg_type: decoded.header.msg_type,
+                is_control,
+            });
+        });
+        up.set_pcap_mirror(Some(mirror));
+
+        // 1. Live EchoRequest (peer1 -> up) triggers EchoResponse (up -> peer1)
+        let echo_req = GtpuPacket::echo_request(11).encode();
+        peer1
+            .send_to(&echo_req, up_addr)
+            .await
+            .expect("send echo req");
+        let mut buf = [0u8; 2048];
+        let _ = tokio::time::timeout(Duration::from_secs(2), peer1.recv_from(&mut buf))
+            .await
+            .expect("echo resp timeout")
+            .expect("recv echo resp");
+
+        // 2. Outbound EchoRequest (up -> peer1)
+        up.send_echo_request(peer1_addr, 12)
+            .await
+            .expect("send outbound echo req");
+        let _ = tokio::time::timeout(Duration::from_secs(2), peer1.recv_from(&mut buf))
+            .await
+            .expect("outbound echo req timeout")
+            .expect("recv outbound echo req");
+
+        // 3. Create tunnel on peer1, then switch to peer2 emitting 1 EndMarker to peer1
+        let ul_teid = up.tunnels().allocate_teid();
+        let old_dl_teid = Teid(0x1010_2020);
+        let new_dl_teid = Teid(0x3030_4040);
+        let ue_ip = Ipv4Addr::new(10, 45, 0, 55);
+        up.tunnels()
+            .create_tunnel(TunnelEntry::new(
+                ul_teid,
+                peer1_addr,
+                old_dl_teid,
+                IpAddr::V4(ue_ip),
+                Imsi::new("001010000000303").expect("valid imsi"),
+                Ebi::DEFAULT,
+                Qci::DEFAULT_INTERNET,
+                UserPlaneMode::VirtualNic,
+            ))
+            .expect("create tunnel");
+
+        up.switch_dl_endpoint_with_end_marker(ul_teid, peer2_addr, new_dl_teid, 1)
+            .await
+            .expect("switch dl endpoint");
+        let _ = tokio::time::timeout(Duration::from_secs(2), peer1.recv_from(&mut buf))
+            .await
+            .expect("end marker timeout")
+            .expect("recv end marker");
+
+        // 4. Downlink G-PDU (up -> peer2) & Uplink G-PDU (peer2 -> up)
+        let inner_dl = crate::packet::build_ipv4_udp_packet(
+            Ipv4Addr::new(10, 200, 0, 1),
+            ue_ip,
+            5201,
+            5202,
+            b"DL-MIRROR-PAYLOAD",
+        )
+        .expect("build inner dl");
+        up.send_downlink_ip(IpAddr::V4(ue_ip), &inner_dl)
+            .await
+            .expect("send dl ip");
+        let _ = tokio::time::timeout(Duration::from_secs(2), peer2.recv_from(&mut buf))
+            .await
+            .expect("dl gpdu timeout")
+            .expect("recv dl gpdu");
+
+        let inner_ul = crate::packet::build_ipv4_udp_packet(
+            ue_ip,
+            Ipv4Addr::new(10, 200, 0, 1),
+            5202,
+            5201,
+            b"UL-MIRROR-PAYLOAD",
+        )
+        .expect("build inner ul");
+        let ul_gtpu = GtpuPacket::g_pdu(ul_teid, inner_ul).encode();
+        peer2
+            .send_to(&ul_gtpu, up_addr)
+            .await
+            .expect("send ul gpdu");
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let frames = captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+
+        // Verify RX EchoRequest (is_control = true)
+        assert!(frames.iter().any(|f| {
+            f.src == peer1_addr
+                && f.dst == up_addr
+                && f.msg_type == GtpuMessageType::EchoRequest
+                && f.is_control
+        }));
+        // Verify TX EchoResponse (is_control = true)
+        assert!(frames.iter().any(|f| {
+            f.src == up_addr
+                && f.dst == peer1_addr
+                && f.msg_type == GtpuMessageType::EchoResponse
+                && f.is_control
+        }));
+        // Verify outbound TX EchoRequest (is_control = true)
+        assert!(frames.iter().any(|f| {
+            f.src == up_addr
+                && f.dst == peer1_addr
+                && f.msg_type == GtpuMessageType::EchoRequest
+                && f.is_control
+        }));
+        // Verify TX EndMarker to old peer1 (is_control = true)
+        assert!(frames.iter().any(|f| {
+            f.src == up_addr
+                && f.dst == peer1_addr
+                && f.msg_type == GtpuMessageType::EndMarker
+                && f.is_control
+        }));
+        // Verify TX G-PDU to new peer2 (is_control = false)
+        assert!(frames.iter().any(|f| {
+            f.src == up_addr
+                && f.dst == peer2_addr
+                && f.msg_type == GtpuMessageType::GPdu
+                && !f.is_control
+        }));
+        // Verify RX G-PDU from peer2 (is_control = false)
+        assert!(frames.iter().any(|f| {
+            f.src == peer2_addr
+                && f.dst == up_addr
+                && f.msg_type == GtpuMessageType::GPdu
+                && !f.is_control
+        }));
+
+        // Clear mirror and verify fast-path disables further capture
+        let count_before = frames.len();
+        up.set_pcap_mirror(None);
+        up.send_echo_request(peer1_addr, 13)
+            .await
+            .expect("send echo after clearing mirror");
+        let count_after = captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        assert_eq!(count_after, count_before);
+
+        up.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mode_b_tun_bridge_forwards_downlink_and_decapsulates_uplink() {
+        let up = GtpuUserPlane::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind GtpuUserPlane");
+        let up_addr = up.local_addr().expect("local addr");
+
+        let peer = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind peer");
+        let peer_addr = peer.local_addr().expect("peer addr");
+
+        // Mode B VirtualNic tunnel
+        let vnic_ul_teid = up.tunnels().allocate_teid();
+        let vnic_dl_teid = Teid(0x7777_8888);
+        let vnic_ue_ip = Ipv4Addr::new(10, 45, 0, 88);
+        up.tunnels()
+            .create_tunnel(TunnelEntry::new(
+                vnic_ul_teid,
+                peer_addr,
+                vnic_dl_teid,
+                IpAddr::V4(vnic_ue_ip),
+                Imsi::new("001010000000404").expect("valid imsi"),
+                Ebi::DEFAULT,
+                Qci::DEFAULT_INTERNET,
+                UserPlaneMode::VirtualNic,
+            ))
+            .expect("create VirtualNic tunnel");
+
+        // Mode A BuiltinGenerator tunnel (uplink must NOT leak to TUN bridge)
+        let mode_a_ul_teid = up.tunnels().allocate_teid();
+        up.tunnels()
+            .create_tunnel(TunnelEntry::new(
+                mode_a_ul_teid,
+                peer_addr,
+                Teid(0x9999_AAAA),
+                IpAddr::V4(Ipv4Addr::new(10, 45, 0, 89)),
+                Imsi::new("001010000000405").expect("valid imsi"),
+                Ebi::DEFAULT,
+                Qci::DEFAULT_INTERNET,
+                UserPlaneMode::BuiltinGenerator,
+            ))
+            .expect("create BuiltinGenerator tunnel");
+
+        let (dl_tun_tx, dl_tun_rx) = mpsc::channel::<Bytes>(16);
+        let (ul_tun_tx, mut ul_tun_rx) = mpsc::channel::<Bytes>(16);
+        let bridge_handle = up.spawn_tun_bridge(dl_tun_rx, ul_tun_tx);
+
+        // 1. Downlink: send real IPv4+UDP packet into TUN bridge -> peer receives GTP-U G-PDU
+        let dl_inner = crate::packet::build_ipv4_udp_packet(
+            Ipv4Addr::new(10, 200, 0, 10),
+            vnic_ue_ip,
+            8080,
+            44321,
+            b"DOWNLINK-MODE-B-TUN",
+        )
+        .expect("build dl ipv4 udp");
+        dl_tun_tx
+            .send(dl_inner.clone())
+            .await
+            .expect("send dl into tun bridge");
+
+        let mut buf = [0u8; 2048];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+            .await
+            .expect("peer dl gpdu timeout")
+            .expect("peer recv dl gpdu");
+        assert_eq!(from, up_addr);
+        let dl_gtpu = GtpuPacket::decode(&buf[..n]).expect("decode dl gpdu");
+        assert_eq!(dl_gtpu.header.msg_type, GtpuMessageType::GPdu);
+        assert_eq!(dl_gtpu.header.teid, vnic_dl_teid);
+        assert_eq!(dl_gtpu.payload, dl_inner);
+
+        // 2. Uplink on Mode A tunnel must NOT appear on ul_tun_rx
+        let mode_a_inner = crate::packet::build_ipv4_udp_packet(
+            Ipv4Addr::new(10, 45, 0, 89),
+            Ipv4Addr::new(10, 200, 0, 10),
+            5000,
+            6000,
+            b"MODE-A-ONLY",
+        )
+        .expect("build mode A ul");
+        let mode_a_gtpu = GtpuPacket::g_pdu(mode_a_ul_teid, mode_a_inner).encode();
+        peer.send_to(&mode_a_gtpu, up_addr)
+            .await
+            .expect("send mode A ul gpdu");
+
+        // 3. Uplink on Mode B VirtualNic tunnel -> decapsulated inner IPv4 arrives on ul_tun_rx
+        let ul_inner = crate::packet::build_ipv4_udp_packet(
+            vnic_ue_ip,
+            Ipv4Addr::new(10, 200, 0, 10),
+            44321,
+            8080,
+            b"UPLINK-MODE-B-TUN",
+        )
+        .expect("build ul ipv4 udp");
+        let ul_gtpu = GtpuPacket::g_pdu(vnic_ul_teid, ul_inner.clone()).encode();
+        peer.send_to(&ul_gtpu, up_addr)
+            .await
+            .expect("send mode B ul gpdu");
+
+        let decapsulated = tokio::time::timeout(Duration::from_secs(2), ul_tun_rx.recv())
+            .await
+            .expect("tun ul recv timeout")
+            .expect("tun ul packet");
+        assert_eq!(decapsulated, ul_inner);
+
+        // Shutdown cleanly terminates the bridge task
+        drop(dl_tun_tx);
+        up.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(2), bridge_handle)
+            .await
+            .expect("bridge task join timeout")
+            .expect("bridge task clean exit");
     }
 }

@@ -20,6 +20,19 @@ use crate::rule::{
 /// Fast-path bit indicating at least one enabled rule carries `AuthBadMac` or `NasBadMac`.
 const CRYPTO_FLAG_BIT: u8 = 1 << 5;
 
+/// Returns `true` when `rule` contains at least one action and every action is a crypto
+/// MAC corruption flag (`AuthBadMac` / `NasBadMac`).
+///
+/// Crypto-only rules are counted once in [`FaultEngine::check_crypto_flags`] and skipped in
+/// [`FaultEngine::evaluate_typed_s1ap`] / [`FaultEngine::evaluate_raw_bytes`]. Mixed rules
+/// (combining crypto flags with signaling/transport actions) are peeked without incrementing
+/// counters in `check_crypto_flags`, leaving the single authoritative increment to the
+/// subsequent signaling evaluation pass.
+#[inline]
+fn is_crypto_only_rule(rule: &FaultRule) -> bool {
+    !rule.actions.is_empty() && rule.actions.iter().all(FaultAction::is_crypto_flag)
+}
+
 /// Metadata about the current signaling/transport event passed to [`FaultEngine`] evaluators.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaultContext {
@@ -504,9 +517,7 @@ impl FaultEngine {
 
         for entry in candidates {
             let rule = &entry.rule;
-            if rule.actions.iter().all(|a| {
-                matches!(a, FaultAction::AuthBadMac | FaultAction::NasBadMac)
-            }) {
+            if is_crypto_only_rule(rule) {
                 continue;
             }
             if !matcher_matches(&rule.matcher, &effective) {
@@ -644,9 +655,7 @@ impl FaultEngine {
 
         for entry in candidates {
             let rule = &entry.rule;
-            if rule.actions.iter().all(|a| {
-                matches!(a, FaultAction::AuthBadMac | FaultAction::NasBadMac)
-            }) {
+            if is_crypto_only_rule(rule) {
                 continue;
             }
             if !matcher_matches(&rule.matcher, &effective) {
@@ -785,16 +794,32 @@ impl FaultEngine {
                 continue;
             }
 
-            let hit_num = entry.total_matches.fetch_add(1, Ordering::Relaxed) + 1;
+            let crypto_only = is_crypto_only_rule(rule);
+            let hit_num = if crypto_only {
+                entry.total_matches.fetch_add(1, Ordering::Relaxed) + 1
+            } else {
+                // Mixed crypto + signaling rule: peek the next 1-based hit count without
+                // incrementing counters so evaluate_typed_s1ap / evaluate_raw_bytes performs
+                // the single authoritative increment.
+                entry.total_matches.load(Ordering::Relaxed) + 1
+            };
+
             if let Some(range) = rule.matcher.nth_hit {
                 if !range.contains(hit_num) {
                     continue;
                 }
             }
 
-            entry.applied_hits.fetch_add(1, Ordering::Relaxed);
+            if crypto_only {
+                entry.applied_hits.fetch_add(1, Ordering::Relaxed);
+            }
             flags.applied_rules.push(rule.id.clone());
-            debug!(rule_id = %rule.id, hit_num, "applying crypto fault flags");
+            debug!(
+                rule_id = %rule.id,
+                hit_num,
+                crypto_only,
+                "applying crypto fault flags"
+            );
 
             for action in &rule.actions {
                 match action {

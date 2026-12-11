@@ -718,4 +718,125 @@ mod tests {
         // Smoke-test zero-delay async helper
         FaultEngine::apply_delay(0).await;
     }
+
+    #[test]
+    fn pure_crypto_rule_single_counted_and_honors_nth_hit() {
+        let engine = FaultEngine::new();
+        engine
+            .upsert_rule(FaultRule {
+                id: "pure-auth-bad-mac".to_owned(),
+                enabled: true,
+                priority: 50,
+                hook_point: HookPoint::DlTypedS1ap,
+                matcher: FaultMatcher {
+                    imsi: Some("001010000000001".to_owned()),
+                    nas_msg_type: Some(0x52),
+                    nth_hit: Some(HitRange::new(1, Some(2))),
+                    ..Default::default()
+                },
+                actions: vec![FaultAction::AuthBadMac],
+            })
+            .expect("valid pure crypto rule");
+
+        let ctx = FaultContext::new()
+            .with_imsi("001010000000001")
+            .with_nas_msg_type(0x52);
+
+        // Call 1: fires in check_crypto_flags, skipped in evaluate_typed_s1ap -> (1, 1)
+        let f1 = engine.check_crypto_flags(&ctx);
+        assert!(f1.auth_bad_mac);
+        assert_eq!(f1.applied_rules, vec!["pure-auth-bad-mac"]);
+        let e1 = engine
+            .evaluate_typed_s1ap(HookPoint::DlTypedS1ap, &ctx, sample_s1_setup_response())
+            .expect("eval 1");
+        assert!(e1.applied_rules.is_empty());
+        assert_eq!(e1.delay_ms, 0);
+        let st1 = engine.get_rule("pure-auth-bad-mac").expect("rule exists");
+        assert_eq!(st1.total_matches, 1);
+        assert_eq!(st1.applied_hits, 1);
+
+        // Call 2: fires again -> (2, 2)
+        let f2 = engine.check_crypto_flags(&ctx);
+        assert!(f2.auth_bad_mac);
+        assert_eq!(f2.applied_rules, vec!["pure-auth-bad-mac"]);
+        let e2 = engine
+            .evaluate_typed_s1ap(HookPoint::DlTypedS1ap, &ctx, sample_s1_setup_response())
+            .expect("eval 2");
+        assert!(e2.applied_rules.is_empty());
+        let st2 = engine.get_rule("pure-auth-bad-mac").expect("rule exists");
+        assert_eq!(st2.total_matches, 2);
+        assert_eq!(st2.applied_hits, 2);
+
+        // Call 3: outside nth_hit(1..=2) -> stops firing, counters -> (3, 2)
+        let f3 = engine.check_crypto_flags(&ctx);
+        assert!(!f3.auth_bad_mac);
+        assert!(f3.applied_rules.is_empty());
+        let e3 = engine
+            .evaluate_typed_s1ap(HookPoint::DlTypedS1ap, &ctx, sample_s1_setup_response())
+            .expect("eval 3");
+        assert!(e3.applied_rules.is_empty());
+        let st3 = engine.get_rule("pure-auth-bad-mac").expect("rule exists");
+        assert_eq!(st3.total_matches, 3);
+        assert_eq!(st3.applied_hits, 2);
+    }
+
+    #[test]
+    fn mixed_crypto_and_signaling_rule_no_double_counting_and_honors_nth_hit() {
+        let engine = FaultEngine::new();
+        engine
+            .upsert_rule(FaultRule {
+                id: "mixed-auth-delay".to_owned(),
+                enabled: true,
+                priority: 50,
+                hook_point: HookPoint::DlTypedS1ap,
+                matcher: FaultMatcher {
+                    imsi: Some("001010000000001".to_owned()),
+                    nas_msg_type: Some(0x52),
+                    nth_hit: Some(HitRange::new(1, Some(1))),
+                    ..Default::default()
+                },
+                actions: vec![
+                    FaultAction::AuthBadMac,
+                    FaultAction::DelayMs { min: 40, max: 40 },
+                ],
+            })
+            .expect("valid mixed rule");
+
+        let ctx = FaultContext::new()
+            .with_imsi("001010000000001")
+            .with_nas_msg_type(0x52);
+
+        // Call 1: check_crypto_flags peeks hit #1 without incrementing, then evaluate_typed_s1ap
+        // applies DelayMs + AuthBadMac and performs the single authoritative increment.
+        let f1 = engine.check_crypto_flags(&ctx);
+        assert!(f1.auth_bad_mac);
+        assert_eq!(f1.applied_rules, vec!["mixed-auth-delay"]);
+
+        let e1 = engine
+            .evaluate_typed_s1ap(HookPoint::DlTypedS1ap, &ctx, sample_s1_setup_response())
+            .expect("eval 1");
+        assert!(e1.auth_bad_mac);
+        assert_eq!(e1.delay_ms, 40);
+        assert_eq!(e1.applied_rules, vec!["mixed-auth-delay"]);
+
+        let st1 = engine.get_rule("mixed-auth-delay").expect("rule exists");
+        assert_eq!(st1.total_matches, 1);
+        assert_eq!(st1.applied_hits, 1);
+
+        // Call 2: nth_hit(1..=1) exhausted -> BOTH crypto flag and delay are skipped!
+        let f2 = engine.check_crypto_flags(&ctx);
+        assert!(!f2.auth_bad_mac);
+        assert!(f2.applied_rules.is_empty());
+
+        let e2 = engine
+            .evaluate_typed_s1ap(HookPoint::DlTypedS1ap, &ctx, sample_s1_setup_response())
+            .expect("eval 2");
+        assert!(!e2.auth_bad_mac);
+        assert_eq!(e2.delay_ms, 0);
+        assert!(e2.applied_rules.is_empty());
+
+        let st2 = engine.get_rule("mixed-auth-delay").expect("rule exists");
+        assert_eq!(st2.total_matches, 2);
+        assert_eq!(st2.applied_hits, 1);
+    }
 }

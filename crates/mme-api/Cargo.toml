@@ -6,13 +6,23 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+axum = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
 mme-common = { workspace = true }
 mme-core = { workspace = true }
 mme-fault = { workspace = true }
 mme-gtpu = { workspace = true }
+mme-nas = { workspace = true }
 mme-pcap = { workspace = true }
+mme-s1ap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+mme-crypto = { workspace = true }
+mme-transport = { workspace = true }

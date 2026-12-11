@@ -1,0 +1,927 @@
+//! Complete HTTP REST API (`/api/v1/*`), Prometheus `/metrics`, WebSocket `/api/v1/ws/events`,
+//! and embedded Web Console router (`build_router`).
+
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{delete, get, patch, post, put};
+use axum::{Json, Router};
+use mme_common::{
+    AuthAlgorithm, CipheringAlgorithm, Ebi, Imsi, IntegrityAlgorithm, MmeConfig, Qci,
+    SecurityConfig, SubscriberRecord, Teid,
+};
+use mme_core::{EmmState, EnbState, EnbSummary, MmeEngine, UeSummary};
+use mme_fault::{FaultRule, FaultRuleStatus};
+use mme_gtpu::{FlowStatsSnapshot, RateMode, TrafficFlowConfig, TrafficProtocol};
+use mme_nas::EmmCause;
+use mme_pcap::{PcapGtpuMode, PcapSessionInfo, PcapStats};
+use mme_s1ap::{Cause, CauseRadioNetwork};
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ApiError, ApiResponse, ApiResult};
+use crate::metrics::metrics_handler;
+use crate::ws::ws_events_handler;
+
+const WEB_INDEX_HTML: &str = include_str!("../../../web/index.html");
+const WEB_APP_JS: &str = include_str!("../../../web/app.js");
+const WEB_STYLE_CSS: &str = include_str!("../../../web/style.css");
+
+/// Shared Axum router state holding the live [`MmeEngine`] and server uptime clock.
+#[derive(Clone)]
+pub struct AppState {
+    pub engine: Arc<MmeEngine>,
+    pub started_at: Instant,
+    pub next_flow_id: Arc<AtomicU32>,
+}
+
+impl AppState {
+    /// Creates a fresh [`AppState`] wrapping `engine`.
+    pub fn new(engine: Arc<MmeEngine>) -> Self {
+        Self {
+            engine,
+            started_at: Instant::now(),
+            next_flow_id: Arc::new(AtomicU32::new(1)),
+        }
+    }
+}
+
+/// Builds the complete `axum::Router` exposing `/api/v1/*`, `/metrics`, and optional Web UI.
+pub fn build_router(engine: Arc<MmeEngine>, enable_web_ui: bool) -> Router {
+    let state = AppState::new(engine);
+
+    let mut router = Router::new()
+        // System & Config
+        .route("/api/v1/health", get(get_health))
+        .route("/api/v1/config", get(get_config))
+        .route("/api/v1/config/security", patch(patch_security_config))
+        // Local HSS Subscribers
+        .route("/api/v1/subscribers", get(list_subscribers))
+        .route(
+            "/api/v1/subscribers/:imsi",
+            put(upsert_subscriber).delete(delete_subscriber),
+        )
+        // eNBs
+        .route("/api/v1/enbs", get(list_enbs))
+        .route("/api/v1/enbs/:enb_id/reset", post(reset_enb))
+        // UEs & Active Signaling
+        .route("/api/v1/ues", get(list_ues))
+        .route("/api/v1/ues/:imsi", get(get_ue))
+        .route("/api/v1/ues/:imsi/paging", post(trigger_ue_paging))
+        .route("/api/v1/ues/:imsi/detach", post(trigger_ue_detach))
+        .route(
+            "/api/v1/ues/:imsi/release-context",
+            post(trigger_ue_release_context),
+        )
+        // Fault Injection Rules
+        .route(
+            "/api/v1/faults",
+            get(list_faults).post(upsert_fault).delete(clear_faults),
+        )
+        .route(
+            "/api/v1/faults/:rule_id",
+            patch(patch_fault).delete(delete_fault),
+        )
+        // S1-U Traffic Flows
+        .route(
+            "/api/v1/traffic/flows",
+            get(list_traffic_flows).post(start_traffic_flow),
+        )
+        .route("/api/v1/traffic/flows/:flow_id", delete(stop_traffic_flow))
+        // PCAPNG Sessions
+        .route(
+            "/api/v1/pcap/sessions",
+            get(list_pcap_sessions).post(start_pcap_session),
+        )
+        .route("/api/v1/pcap/sessions/:id/stop", post(stop_pcap_session))
+        .route(
+            "/api/v1/pcap/sessions/:id/download",
+            get(download_pcap_session),
+        )
+        // WebSocket Event Stream
+        .route("/api/v1/ws/events", get(ws_events_handler))
+        // Prometheus Metrics
+        .route("/metrics", get(metrics_handler));
+
+    if enable_web_ui {
+        router = router
+            .route("/", get(serve_web_index))
+            .route("/assets/app.js", get(serve_web_js))
+            .route("/assets/style.css", get(serve_web_css));
+    }
+
+    router.with_state(state)
+}
+
+// ============================================================================
+// System & Configuration Handlers
+// ============================================================================
+
+/// Response payload for `GET /api/v1/health`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    pub sctp_backend: String,
+    pub uptime_sec: u64,
+    pub active_enbs: usize,
+    pub active_ues: usize,
+}
+
+async fn get_health(State(state): State<AppState>) -> Json<ApiResponse<HealthResponse>> {
+    let cfg = state.engine.config();
+    let active_enbs = state
+        .engine
+        .list_enbs()
+        .into_iter()
+        .filter(|e| e.state != EnbState::Disconnected)
+        .count();
+    let active_ues = state
+        .engine
+        .list_ues()
+        .into_iter()
+        .filter(|u| u.emm_state != EmmState::Deregistered)
+        .count();
+
+    ApiResponse::ok(HealthResponse {
+        status: "ok".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        sctp_backend: cfg.s1_mme.sctp_backend.to_string(),
+        uptime_sec: state.started_at.elapsed().as_secs(),
+        active_enbs,
+        active_ues,
+    })
+}
+
+async fn get_config(State(state): State<AppState>) -> Json<ApiResponse<MmeConfig>> {
+    ApiResponse::ok(state.engine.config())
+}
+
+/// Request payload for `PATCH /api/v1/config/security`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateSecurityRequest {
+    pub ciphering_order: Vec<CipheringAlgorithm>,
+    pub integrity_order: Vec<IntegrityAlgorithm>,
+}
+
+async fn patch_security_config(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateSecurityRequest>,
+) -> ApiResult<Json<ApiResponse<SecurityConfig>>> {
+    state
+        .engine
+        .update_security_order(req.ciphering_order, req.integrity_order)?;
+    Ok(ApiResponse::ok(state.engine.config().security))
+}
+
+// ============================================================================
+// Local HSS Subscriber Handlers
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+struct SubscriberQuery {
+    #[serde(default)]
+    imsi: Option<String>,
+}
+
+async fn list_subscribers(
+    State(state): State<AppState>,
+    Query(query): Query<SubscriberQuery>,
+) -> Json<ApiResponse<Vec<SubscriberRecord>>> {
+    let mut subs = state.engine.hss().list();
+    if let Some(filter) = query.imsi.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        subs.retain(|s| s.imsi.as_str().contains(&filter));
+    }
+    ApiResponse::ok(subs)
+}
+
+/// Flexible subscriber upsert payload accepting either byte arrays (`SubscriberRecord` wire JSON)
+/// or hex strings for `k`, `opc`, `op`, and `amf`.
+#[derive(Debug, Deserialize)]
+pub struct SubscriberUpsertRequest {
+    #[serde(default)]
+    pub imsi: Option<String>,
+    #[serde(default = "default_auth_algo")]
+    pub auth_algo: AuthAlgorithm,
+    #[serde(deserialize_with = "deserialize_fixed_bytes_16")]
+    pub k: [u8; 16],
+    #[serde(default, deserialize_with = "deserialize_opt_fixed_bytes_16")]
+    pub opc: Option<[u8; 16]>,
+    #[serde(default, deserialize_with = "deserialize_opt_fixed_bytes_16")]
+    pub op: Option<[u8; 16]>,
+    #[serde(
+        default = "default_amf",
+        deserialize_with = "deserialize_fixed_bytes_2"
+    )]
+    pub amf: [u8; 2],
+    #[serde(default)]
+    pub sqn: u64,
+    #[serde(default = "default_apn")]
+    pub apn: String,
+    #[serde(default = "default_qci")]
+    pub default_qci: Qci,
+    #[serde(default = "default_ambr_dl")]
+    pub ue_ambr_dl: u64,
+    #[serde(default = "default_ambr_ul")]
+    pub ue_ambr_ul: u64,
+    #[serde(default = "default_true")]
+    pub allow_endc: bool,
+}
+
+const fn default_auth_algo() -> AuthAlgorithm {
+    AuthAlgorithm::Milenage
+}
+const fn default_amf() -> [u8; 2] {
+    [0x80, 0x00]
+}
+fn default_apn() -> String {
+    "internet".to_string()
+}
+const fn default_qci() -> Qci {
+    Qci::DEFAULT_INTERNET
+}
+const fn default_ambr_dl() -> u64 {
+    1_000_000_000
+}
+const fn default_ambr_ul() -> u64 {
+    500_000_000
+}
+const fn default_true() -> bool {
+    true
+}
+
+async fn upsert_subscriber(
+    State(state): State<AppState>,
+    Path(imsi_path): Path<String>,
+    Json(req): Json<SubscriberUpsertRequest>,
+) -> ApiResult<Json<ApiResponse<SubscriberRecord>>> {
+    let path_imsi = Imsi::new(&imsi_path)?;
+    if let Some(ref body_imsi) = req.imsi {
+        if body_imsi.trim() != path_imsi.as_str() {
+            return Err(ApiError::BadRequest(format!(
+                "body IMSI '{body_imsi}' does not match path IMSI '{path_imsi}'"
+            )));
+        }
+    }
+
+    let record = SubscriberRecord {
+        imsi: path_imsi.clone(),
+        auth_algo: req.auth_algo,
+        k: req.k,
+        opc: req.opc,
+        op: req.op,
+        amf: req.amf,
+        sqn: req.sqn,
+        apn: req.apn,
+        default_qci: req.default_qci,
+        ue_ambr_dl: req.ue_ambr_dl,
+        ue_ambr_ul: req.ue_ambr_ul,
+        allow_endc: req.allow_endc,
+    };
+
+    state.engine.hss().upsert(record)?;
+    let stored = state.engine.hss().get(&path_imsi).ok_or_else(|| {
+        ApiError::Internal(format!(
+            "subscriber '{path_imsi}' missing immediately after upsert"
+        ))
+    })?;
+    Ok(ApiResponse::ok(stored))
+}
+
+async fn delete_subscriber(
+    State(state): State<AppState>,
+    Path(imsi_path): Path<String>,
+) -> ApiResult<Json<ApiResponse<SubscriberRecord>>> {
+    let imsi = Imsi::new(&imsi_path)?;
+    let removed = state
+        .engine
+        .hss()
+        .remove(&imsi)
+        .ok_or_else(|| ApiError::NotFound(format!("subscriber '{imsi}' not found")))?;
+    Ok(ApiResponse::ok(removed))
+}
+
+// ============================================================================
+// eNB Handlers
+// ============================================================================
+
+async fn list_enbs(State(state): State<AppState>) -> Json<ApiResponse<Vec<EnbSummary>>> {
+    ApiResponse::ok(state.engine.list_enbs())
+}
+
+#[derive(Debug, Serialize)]
+struct EnbActionResponse {
+    enb_id: String,
+    action: &'static str,
+}
+
+async fn reset_enb(
+    State(state): State<AppState>,
+    Path(enb_id): Path<String>,
+) -> ApiResult<Json<ApiResponse<EnbActionResponse>>> {
+    state.engine.trigger_enb_reset(&enb_id).await?;
+    Ok(ApiResponse::ok(EnbActionResponse {
+        enb_id,
+        action: "reset_sent",
+    }))
+}
+
+// ============================================================================
+// UE & Active Signaling Handlers
+// ============================================================================
+
+async fn list_ues(State(state): State<AppState>) -> Json<ApiResponse<Vec<UeSummary>>> {
+    ApiResponse::ok(state.engine.list_ues())
+}
+
+async fn get_ue(
+    State(state): State<AppState>,
+    Path(imsi_path): Path<String>,
+) -> ApiResult<Json<ApiResponse<UeSummary>>> {
+    let imsi = Imsi::new(&imsi_path)?;
+    let ue = state
+        .engine
+        .get_ue(&imsi)
+        .ok_or_else(|| ApiError::NotFound(format!("UE '{imsi}' not found")))?;
+    Ok(ApiResponse::ok(ue))
+}
+
+#[derive(Debug, Serialize)]
+struct UeActionResponse {
+    imsi: String,
+    action: &'static str,
+}
+
+async fn trigger_ue_paging(
+    State(state): State<AppState>,
+    Path(imsi_path): Path<String>,
+) -> ApiResult<Json<ApiResponse<UeActionResponse>>> {
+    let imsi = Imsi::new(&imsi_path)?;
+    state.engine.trigger_paging(&imsi).await?;
+    Ok(ApiResponse::ok(UeActionResponse {
+        imsi: imsi.to_string(),
+        action: "paging_sent",
+    }))
+}
+
+/// Optional request body for `POST /api/v1/ues/:imsi/detach`.
+#[derive(Debug, Default, Deserialize)]
+pub struct DetachUeRequest {
+    /// Optional numeric 3GPP TS 24.301 EMM Cause code.
+    #[serde(default)]
+    pub cause: Option<u8>,
+}
+
+async fn trigger_ue_detach(
+    State(state): State<AppState>,
+    Path(imsi_path): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<ApiResponse<UeActionResponse>>> {
+    let imsi = Imsi::new(&imsi_path)?;
+    let req: DetachUeRequest = parse_optional_json(&body)?;
+    state
+        .engine
+        .trigger_mt_detach(&imsi, req.cause.map(EmmCause))
+        .await?;
+    Ok(ApiResponse::ok(UeActionResponse {
+        imsi: imsi.to_string(),
+        action: "detach_sent",
+    }))
+}
+
+/// Optional request body for `POST /api/v1/ues/:imsi/release-context`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ReleaseContextRequest {
+    /// Optional 3GPP TS 36.413 S1AP Cause (defaults to `RadioNetwork::UserInactivity`).
+    #[serde(default)]
+    pub cause: Option<Cause>,
+}
+
+async fn trigger_ue_release_context(
+    State(state): State<AppState>,
+    Path(imsi_path): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<ApiResponse<UeActionResponse>>> {
+    let imsi = Imsi::new(&imsi_path)?;
+    let req: ReleaseContextRequest = parse_optional_json(&body)?;
+    let cause = req
+        .cause
+        .unwrap_or(Cause::RadioNetwork(CauseRadioNetwork::UserInactivity));
+    state
+        .engine
+        .trigger_ue_context_release(&imsi, cause)
+        .await?;
+    Ok(ApiResponse::ok(UeActionResponse {
+        imsi: imsi.to_string(),
+        action: "release_context_sent",
+    }))
+}
+
+// ============================================================================
+// Fault Injection Handlers
+// ============================================================================
+
+async fn list_faults(State(state): State<AppState>) -> Json<ApiResponse<Vec<FaultRuleStatus>>> {
+    ApiResponse::ok(state.engine.faults().list_rules())
+}
+
+async fn upsert_fault(
+    State(state): State<AppState>,
+    Json(rule): Json<FaultRule>,
+) -> ApiResult<Json<ApiResponse<FaultRuleStatus>>> {
+    let rule_id = rule.id.clone();
+    state.engine.faults().upsert_rule(rule)?;
+    let status = state
+        .engine
+        .faults()
+        .get_rule(&rule_id)
+        .ok_or_else(|| ApiError::Internal(format!("fault rule '{rule_id}' missing after upsert")))?;
+    Ok(ApiResponse::ok(status))
+}
+
+/// Request body for `PATCH /api/v1/faults/:rule_id`.
+#[derive(Debug, Deserialize)]
+pub struct PatchFaultRequest {
+    pub enabled: bool,
+}
+
+async fn patch_fault(
+    State(state): State<AppState>,
+    Path(rule_id): Path<String>,
+    Json(req): Json<PatchFaultRequest>,
+) -> ApiResult<Json<ApiResponse<FaultRuleStatus>>> {
+    state.engine.faults().set_enabled(&rule_id, req.enabled)?;
+    let status = state
+        .engine
+        .faults()
+        .get_rule(&rule_id)
+        .ok_or_else(|| ApiError::NotFound(format!("fault rule '{rule_id}' not found")))?;
+    Ok(ApiResponse::ok(status))
+}
+
+#[derive(Debug, Serialize)]
+struct ClearFaultsResponse {
+    cleared: bool,
+}
+
+async fn clear_faults(State(state): State<AppState>) -> Json<ApiResponse<ClearFaultsResponse>> {
+    state.engine.faults().clear_all();
+    ApiResponse::ok(ClearFaultsResponse { cleared: true })
+}
+
+async fn delete_fault(
+    State(state): State<AppState>,
+    Path(rule_id): Path<String>,
+) -> ApiResult<Json<ApiResponse<FaultRuleStatus>>> {
+    let removed = state
+        .engine
+        .faults()
+        .remove_rule(&rule_id)
+        .ok_or_else(|| ApiError::NotFound(format!("fault rule '{rule_id}' not found")))?;
+    Ok(ApiResponse::ok(removed))
+}
+
+// ============================================================================
+// S1-U Traffic Flow Handlers
+// ============================================================================
+
+async fn list_traffic_flows(
+    State(state): State<AppState>,
+) -> Json<ApiResponse<Vec<FlowStatsSnapshot>>> {
+    let mut flows = state.engine.gtpu().list_flows();
+    flows.sort_by_key(|f| f.flow_id);
+    ApiResponse::ok(flows)
+}
+
+/// Request body for `POST /api/v1/traffic/flows`.
+///
+/// Callers may identify the target tunnel by either `target_ul_teid` OR `imsi` (+ optional `ebi`).
+#[derive(Debug, Deserialize)]
+pub struct StartTrafficFlowRequest {
+    #[serde(default)]
+    pub flow_id: Option<u32>,
+    #[serde(default)]
+    pub target_ul_teid: Option<Teid>,
+    #[serde(default)]
+    pub imsi: Option<String>,
+    #[serde(default)]
+    pub ebi: Option<u8>,
+    #[serde(default = "default_traffic_protocol")]
+    pub protocol: TrafficProtocol,
+    #[serde(default = "default_payload_size")]
+    pub payload_size: usize,
+    #[serde(default = "default_rate_mode")]
+    pub rate_mode: RateMode,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default = "default_src_ip")]
+    pub src_ip: Ipv4Addr,
+    #[serde(default = "default_src_port")]
+    pub src_port: u16,
+    #[serde(default = "default_dst_port")]
+    pub dst_port: u16,
+    #[serde(default)]
+    pub echo_loopback: bool,
+}
+
+const fn default_traffic_protocol() -> TrafficProtocol {
+    TrafficProtocol::Udp
+}
+const fn default_payload_size() -> usize {
+    1200
+}
+const fn default_rate_mode() -> RateMode {
+    RateMode::Cbr { bps: 10_000_000 }
+}
+const fn default_src_ip() -> Ipv4Addr {
+    Ipv4Addr::new(10, 200, 0, 1)
+}
+const fn default_src_port() -> u16 {
+    50000
+}
+const fn default_dst_port() -> u16 {
+    50001
+}
+
+/// Response payload for `POST /api/v1/traffic/flows`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartTrafficFlowResponse {
+    pub flow_id: u32,
+    pub config: TrafficFlowConfig,
+    pub stats: FlowStatsSnapshot,
+}
+
+async fn start_traffic_flow(
+    State(state): State<AppState>,
+    Json(req): Json<StartTrafficFlowRequest>,
+) -> ApiResult<Json<ApiResponse<StartTrafficFlowResponse>>> {
+    let target_ul_teid = resolve_target_ul_teid(&state.engine, req.target_ul_teid, req.imsi.as_deref(), req.ebi)?;
+
+    let flow_id = match req.flow_id {
+        Some(id) => id,
+        None => {
+            let mut candidate = state.next_flow_id.fetch_add(1, Ordering::Relaxed);
+            while state.engine.gtpu().flow_stats(candidate).is_some() {
+                candidate = state.next_flow_id.fetch_add(1, Ordering::Relaxed);
+            }
+            candidate
+        }
+    };
+
+    let cfg = TrafficFlowConfig {
+        flow_id,
+        target_ul_teid,
+        protocol: req.protocol,
+        payload_size: req.payload_size,
+        rate_mode: req.rate_mode,
+        duration_ms: req.duration_ms,
+        src_ip: req.src_ip,
+        src_port: req.src_port,
+        dst_port: req.dst_port,
+        echo_loopback: req.echo_loopback,
+    };
+
+    state.engine.gtpu().start_flow(cfg.clone())?;
+    let stats = state
+        .engine
+        .gtpu()
+        .flow_stats(flow_id)
+        .unwrap_or(FlowStatsSnapshot {
+            flow_id,
+            tx_packets: 0,
+            tx_bytes: 0,
+            rx_packets: 0,
+            rx_bytes: 0,
+            lost_packets: 0,
+            out_of_order_packets: 0,
+            duplicate_packets: 0,
+            dl_bps: 0,
+            ul_bps: 0,
+            avg_rtt_us: 0.0,
+            tunnel_switches: 0,
+        });
+
+    Ok(ApiResponse::ok(StartTrafficFlowResponse {
+        flow_id,
+        config: cfg,
+        stats,
+    }))
+}
+
+fn resolve_target_ul_teid(
+    engine: &MmeEngine,
+    explicit_teid: Option<Teid>,
+    imsi_opt: Option<&str>,
+    ebi_opt: Option<u8>,
+) -> ApiResult<Teid> {
+    if let Some(teid) = explicit_teid {
+        return Ok(teid);
+    }
+
+    let Some(imsi_raw) = imsi_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(ApiError::BadRequest(
+            "either 'target_ul_teid' or 'imsi' must be specified".to_string(),
+        ));
+    };
+
+    let imsi = Imsi::new(imsi_raw)?;
+    let tunnels = engine.gtpu().tunnels();
+
+    if let Some(ebi_val) = ebi_opt {
+        let ebi = Ebi::new(ebi_val)?;
+        if let Some(entry) = tunnels.lookup_by_imsi_ebi(&imsi, ebi) {
+            return Ok(entry.local_ul_teid);
+        }
+        return Err(ApiError::NotFound(format!(
+            "no active S1-U tunnel for IMSI '{imsi}' EBI {ebi}"
+        )));
+    }
+
+    if let Some(entry) = tunnels.lookup_by_imsi_ebi(&imsi, Ebi::DEFAULT) {
+        return Ok(entry.local_ul_teid);
+    }
+
+    if let Some(ue) = engine.get_ue(&imsi) {
+        if let Some(bearer) = ue.bearers.first() {
+            return Ok(bearer.ul_teid);
+        }
+    }
+
+    if let Some(entry) = tunnels
+        .list_tunnels()
+        .into_iter()
+        .find(|t| t.imsi == imsi)
+    {
+        return Ok(entry.local_ul_teid);
+    }
+
+    Err(ApiError::NotFound(format!(
+        "no active S1-U tunnel found for IMSI '{imsi}'"
+    )))
+}
+
+async fn stop_traffic_flow(
+    State(state): State<AppState>,
+    Path(flow_id): Path<u32>,
+) -> ApiResult<Json<ApiResponse<FlowStatsSnapshot>>> {
+    let stats = state.engine.gtpu().stop_flow(flow_id)?;
+    Ok(ApiResponse::ok(stats))
+}
+
+// ============================================================================
+// PCAPNG Session Handlers
+// ============================================================================
+
+async fn list_pcap_sessions(
+    State(state): State<AppState>,
+) -> Json<ApiResponse<Vec<PcapSessionInfo>>> {
+    ApiResponse::ok(state.engine.pcap().active_sessions())
+}
+
+/// Request body for `POST /api/v1/pcap/sessions`.
+#[derive(Debug, Deserialize)]
+pub struct StartPcapSessionRequest {
+    pub name: String,
+    #[serde(default)]
+    pub gtpu_mode: Option<PcapGtpuMode>,
+    #[serde(default)]
+    pub gtpu_sample_rate: Option<u32>,
+}
+
+async fn start_pcap_session(
+    State(state): State<AppState>,
+    Json(req): Json<StartPcapSessionRequest>,
+) -> ApiResult<Json<ApiResponse<PcapSessionInfo>>> {
+    let info = match (req.gtpu_mode, req.gtpu_sample_rate) {
+        (Some(mode), sample_rate) => state.engine.pcap().start_session_with_options(
+            req.name,
+            mode,
+            sample_rate.unwrap_or(100),
+        )?,
+        (None, Some(sample_rate)) => {
+            let default_mode = PcapGtpuMode::from(state.engine.config().pcap.gtpu_mode);
+            state
+                .engine
+                .pcap()
+                .start_session_with_options(req.name, default_mode, sample_rate)?
+        }
+        (None, None) => state.engine.pcap().start_session(req.name)?,
+    };
+    Ok(ApiResponse::ok(info))
+}
+
+/// Response body for `POST /api/v1/pcap/sessions/:id/stop`.
+#[derive(Debug, Clone, Serialize)]
+pub struct StopPcapSessionResponse {
+    pub id: String,
+    pub active: bool,
+    pub packets_written: u64,
+    #[serde(flatten)]
+    pub stats: PcapStats,
+}
+
+async fn stop_pcap_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ApiResponse<StopPcapSessionResponse>>> {
+    let stats = state.engine.pcap().stop_session(&id).await?;
+    let packets_written = stats
+        .s1ap_packets
+        .saturating_add(stats.plain_nas_packets)
+        .saturating_add(stats.gtpu_packets);
+    Ok(ApiResponse::ok(StopPcapSessionResponse {
+        id,
+        active: false,
+        packets_written,
+        stats,
+    }))
+}
+
+async fn download_pcap_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let path = state
+        .engine
+        .pcap()
+        .session_path(&id)
+        .ok_or_else(|| ApiError::NotFound(format!("PCAP session '{id}' not found")))?;
+
+    let raw = tokio::fs::read(&path).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            ApiError::NotFound(format!("PCAP file for session '{id}' no longer exists"))
+        } else {
+            ApiError::Io(err)
+        }
+    })?;
+
+    let filename = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or("capture.pcapng");
+    let safe_filename: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let final_name = if safe_filename.is_empty() {
+        "capture.pcapng".to_string()
+    } else {
+        safe_filename
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.tcpdump.pcap"),
+    );
+    if let Ok(disposition) = HeaderValue::from_str(&format!("attachment; filename=\"{final_name}\""))
+    {
+        headers.insert(header::CONTENT_DISPOSITION, disposition);
+    }
+
+    Ok((StatusCode::OK, headers, raw))
+}
+
+// ============================================================================
+// Embedded Web Console Asset Handlers
+// ============================================================================
+
+async fn serve_web_index() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        WEB_INDEX_HTML,
+    )
+}
+
+async fn serve_web_js() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        WEB_APP_JS,
+    )
+}
+
+async fn serve_web_css() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        WEB_STYLE_CSS,
+    )
+}
+
+// ============================================================================
+// Parsing & Deserialization Helpers
+// ============================================================================
+
+fn parse_optional_json<T: Default + for<'de> Deserialize<'de>>(bytes: &[u8]) -> ApiResult<T> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|err| ApiError::BadRequest(format!("invalid JSON body: {err}")))
+}
+
+fn parse_fixed_hex<const N: usize>(raw: &str) -> Result<[u8; N], String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let decoded = hex::decode(stripped).map_err(|e| format!("invalid hex string: {e}"))?;
+    if decoded.len() != N {
+        return Err(format!(
+            "expected {N} bytes ({} hex chars), got {} bytes",
+            N * 2,
+            decoded.len()
+        ));
+    }
+    let mut out = [0u8; N];
+    out.copy_from_slice(&decoded);
+    Ok(out)
+}
+
+struct FixedBytesVisitor<const N: usize>;
+
+impl<'de, const N: usize> Visitor<'de> for FixedBytesVisitor<N> {
+    type Value = [u8; N];
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a {N}-byte array or {}-char hex string", N * 2)
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        parse_fixed_hex::<N>(v).map_err(E::custom)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = [0u8; N];
+        for (idx, slot) in out.iter_mut().enumerate() {
+            *slot = seq
+                .next_element()?
+                .ok_or_else(|| de::Error::invalid_length(idx, &self))?;
+        }
+        if seq.next_element::<de::IgnoredAny>()?.is_some() {
+            return Err(de::Error::invalid_length(N + 1, &self));
+        }
+        Ok(out)
+    }
+}
+
+fn deserialize_fixed_bytes_16<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 16], D::Error> {
+    d.deserialize_any(FixedBytesVisitor::<16>)
+}
+
+fn deserialize_fixed_bytes_2<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 2], D::Error> {
+    d.deserialize_any(FixedBytesVisitor::<2>)
+}
+
+struct OptFixedBytesVisitor<const N: usize>;
+
+impl<'de, const N: usize> Visitor<'de> for OptFixedBytesVisitor<N> {
+    type Value = Option<[u8; N]>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "null, a {N}-byte array, or a {}-char hex string", N * 2)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        if v.trim().is_empty() {
+            Ok(None)
+        } else {
+            parse_fixed_hex::<N>(v).map(Some).map_err(E::custom)
+        }
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        FixedBytesVisitor::<N>.visit_seq(seq).map(Some)
+    }
+}
+
+fn deserialize_opt_fixed_bytes_16<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<[u8; 16]>, D::Error> {
+    d.deserialize_option(OptFixedBytesVisitor::<16>)
+}

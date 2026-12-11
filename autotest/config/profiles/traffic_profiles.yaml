@@ -1,0 +1,46 @@
+# Reusable GTP-U Traffic Profiles for Layer 2 Automated Tests
+profiles:
+  smoke_udp:
+    protocol: "Udp"
+    payload_size: 1200
+    rate_mode:
+      Cbr:
+        bps: 10000000
+    duration_sec: 5.0
+    min_dl_mbps: 8.0
+    max_loss_ratio: 0.01
+    max_rtt_ms: 50.0
+
+  endc_option3x_dl:
+    protocol: "Udp"
+    payload_size: 1360
+    rate_mode:
+      Cbr:
+        bps: 800000000
+    duration_sec: 30.0
+    min_dl_mbps: 720.0
+    max_loss_ratio: 0.01
+    max_rtt_ms: 40.0
+    min_tunnel_switches: 1
+
+  burst_scheduler:
+    protocol: "Udp"
+    payload_size: 1360
+    rate_mode:
+      Burst:
+        peak_bps: 500000000
+        on_ms: 200
+        off_ms: 100
+    duration_sec: 15.0
+    min_dl_mbps: 250.0
+    max_loss_ratio: 0.02
+    max_rtt_ms: 60.0
+
+  max_rate_peak:
+    protocol: "Udp"
+    payload_size: 1360
+    rate_mode: "MaxRate"
+    duration_sec: 20.0
+    min_dl_mbps: 800.0
+    max_loss_ratio: 0.03
+    max_rtt_ms: 80.0

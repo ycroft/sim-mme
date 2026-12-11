@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MME Simulator Console — LTE &amp; 5G-NSA EN-DC</title>
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" id="ws-dot" title="WebSocket Status"></span>
+        <div>
+          <h1>MME Simulator</h1>
+          <div class="brand-sub" id="sys-meta">Connecting to control plane...</div>
+        </div>
+      </div>
+
+      <div class="kpi-strip">
+        <div class="kpi">
+          <span class="kpi-label">eNBs</span>
+          <span class="kpi-val" id="kpi-enbs">0</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Active UEs</span>
+          <span class="kpi-val" id="kpi-ues">0</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">5G EN-DC</span>
+          <span class="kpi-val accent-purple" id="kpi-endc">0</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Fault Rules</span>
+          <span class="kpi-val accent-amber" id="kpi-faults">0</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Flows</span>
+          <span class="kpi-val accent-cyan" id="kpi-flows">0</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Uptime</span>
+          <span class="kpi-val" id="kpi-uptime">0s</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <a class="btn btn-ghost btn-sm" href="/metrics" target="_blank" rel="noopener">/metrics</a>
+        <button class="btn btn-ghost btn-sm" id="btn-refresh" type="button">Refresh</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="overview" role="tab" aria-selected="true">Overview &amp; UEs</button>
+      <button class="tab" data-tab="signaling" role="tab" aria-selected="false">Live Signaling &amp; PCAPNG</button>
+      <button class="tab" data-tab="traffic" role="tab" aria-selected="false">S1-U Traffic Engine</button>
+      <button class="tab" data-tab="faults" role="tab" aria-selected="false">Fault Injection</button>
+    </nav>
+
+    <div id="toast-container" class="toast-container"></div>
+
+    <main class="content">
+      <!-- PANEL 1: OVERVIEW -->
+      <section class="panel active" id="panel-overview">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h2>Connected Base Stations (eNBs)</h2>
+              <span class="badge badge-neutral" id="enb-count-badge">0</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>eNB ID</th>
+                    <th>Name</th>
+                    <th>SCTP Peer</th>
+                    <th>State</th>
+                    <th>TACs</th>
+                    <th>UEs</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="enbs-tbody">
+                  <tr><td colspan="7" class="empty">No eNBs connected</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>NAS Security Priority Order</h2>
+              <span class="badge badge-info" id="sec-current-badge">EEA2 / EIA2</span>
+            </div>
+            <div class="card-body">
+              <div class="form-row">
+                <label>Ciphering Order (comma-separated: EEA2,EEA1,EEA3,EEA0)</label>
+                <input type="text" id="input-eea-order" value="EEA2,EEA1,EEA3,EEA0" />
+              </div>
+              <div class="form-row">
+                <label>Integrity Order (comma-separated: EIA2,EIA1,EIA3,EIA0)</label>
+                <input type="text" id="input-eia-order" value="EIA2,EIA1,EIA3,EIA0" />
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-primary btn-sm" id="btn-save-security" type="button">Apply Security Order</button>
+                <button class="btn btn-ghost btn-sm" id="btn-preset-eea0" type="button">Test EEA0+EIA2</button>
+                <button class="btn btn-ghost btn-sm" id="btn-preset-eea2" type="button">Restore EEA2+EIA2</button>
+              </div>
+              <div class="config-summary" id="config-summary"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Active UE Contexts &amp; Bearers</h2>
+            <span class="badge badge-neutral" id="ue-count-badge">0</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>IMSI</th>
+                  <th>eNB / S1AP IDs</th>
+                  <th>EMM State</th>
+                  <th>RAT Mode</th>
+                  <th>UE IP</th>
+                  <th>Security</th>
+                  <th>Bearers (EBI / UL TEID)</th>
+                  <th>Control Actions</th>
+                </tr>
+              </thead>
+              <tbody id="ues-tbody">
+                <tr><td colspan="8" class="empty">No UE contexts active</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Local HSS Subscribers</h2>
+            <div class="header-tools">
+              <span class="badge badge-neutral" id="sub-count-badge">0</span>
+              <button class="btn btn-primary btn-sm" id="btn-toggle-add-sub" type="button">+ Add USIM</button>
+            </div>
+          </div>
+          <div class="card-body hidden" id="add-sub-box">
+            <div class="grid-4">
+              <div class="form-row">
+                <label>IMSI (15 digits)</label>
+                <input type="text" id="sub-imsi" placeholder="001010000000099" />
+              </div>
+              <div class="form-row">
+                <label>Auth Algo</label>
+                <select id="sub-algo">
+                  <option value="milenage">Milenage</option>
+                  <option value="xor">XOR</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label>K (32 hex chars)</label>
+                <input type="text" id="sub-k" value="465b5ce8b199b49faa5f0a2ee238a6bc" />
+              </div>
+              <div class="form-row">
+                <label>OPc (32 hex chars)</label>
+                <input type="text" id="sub-opc" value="e8ed289deba952e4283b54e88e6183ca" />
+              </div>
+              <div class="form-row">
+                <label>APN</label>
+                <input type="text" id="sub-apn" value="internet" />
+              </div>
+              <div class="form-row">
+                <label>UE-AMBR DL (bps)</label>
+                <input type="number" id="sub-ambr-dl" value="5000000000" />
+              </div>
+              <div class="form-row">
+                <label>UE-AMBR UL (bps)</label>
+                <input type="number" id="sub-ambr-ul" value="1000000000" />
+              </div>
+              <div class="form-row checkbox-row">
+                <label><input type="checkbox" id="sub-endc" checked /> Allow 5G EN-DC</label>
+                <button class="btn btn-primary btn-sm" id="btn-submit-sub" type="button">Save Subscriber</button>
+              </div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>IMSI</th>
+                  <th>Algo</th>
+                  <th>SQN</th>
+                  <th>APN</th>
+                  <th>QCI</th>
+                  <th>UE-AMBR (DL / UL)</th>
+                  <th>EN-DC</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="subs-tbody">
+                <tr><td colspan="8" class="empty">No subscribers loaded</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- PANEL 2: LIVE SIGNALING & PCAPNG -->
+      <section class="panel" id="panel-signaling">
+        <div class="card">
+          <div class="card-header">
+            <h2>Native PCAPNG Capture Sessions (Wireshark-Ready: S1AP + Plain NAS + GTP-U)</h2>
+            <span class="badge badge-neutral" id="pcap-count-badge">0 active</span>
+          </div>
+          <div class="card-body">
+            <div class="toolbar">
+              <input type="text" id="pcap-name" placeholder="Session name (e.g. endc_debug)" value="live_capture" />
+              <select id="pcap-gtpu-mode">
+                <option value="control_only">GTP-U: Control Only</option>
+                <option value="sampled">GTP-U: Sampled (1/100)</option>
+                <option value="all">GTP-U: All</option>
+                <option value="off">GTP-U: Off</option>
+              </select>
+              <button class="btn btn-primary btn-sm" id="btn-pcap-start" type="button">Start Recording</button>
+            </div>
+            <div class="pcap-list" id="pcap-sessions-list"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Real-Time S1AP / NAS Signaling Stream</h2>
+            <div class="header-tools">
+              <input type="text" id="sig-filter-imsi" class="input-sm" placeholder="Filter IMSI..." />
+              <input type="text" id="sig-filter-text" class="input-sm" placeholder="Search procedure / summary..." />
+              <button class="btn btn-ghost btn-sm" id="btn-sig-pause" type="button">Pause</button>
+              <button class="btn btn-ghost btn-sm" id="btn-sig-clear" type="button">Clear</button>
+            </div>
+          </div>
+          <div class="sig-layout">
+            <div class="table-wrap sig-table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Seq</th>
+                    <th>Time</th>
+                    <th>Dir</th>
+                    <th>Layer</th>
+                    <th>eNB</th>
+                    <th>IMSI</th>
+                    <th>Procedure / NAS</th>
+                    <th>Summary</th>
+                  </tr>
+                </thead>
+                <tbody id="sig-tbody">
+                  <tr><td colspan="8" class="empty">Waiting for live signaling events over WebSocket...</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="sig-inspector" id="sig-inspector">
+              <div class="inspector-title">Event Inspector</div>
+              <pre id="sig-detail-json">Click any signaling event row to inspect fields and raw hex PDU.</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PANEL 3: S1-U TRAFFIC ENGINE -->
+      <section class="panel" id="panel-traffic">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h2>Start S1-U Downlink Traffic Flow</h2>
+            </div>
+            <div class="card-body">
+              <div class="grid-2">
+                <div class="form-row">
+                  <label>Target UE (IMSI)</label>
+                  <select id="tf-imsi">
+                    <option value="">-- Manual UL TEID --</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>Manual UL TEID (optional if IMSI chosen)</label>
+                  <input type="number" id="tf-teid" placeholder="e.g. 1" />
+                </div>
+                <div class="form-row">
+                  <label>Protocol</label>
+                  <select id="tf-proto">
+                    <option value="Udp">UDP (MMET Probe)</option>
+                    <option value="IcmpEcho">ICMP Echo</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>Rate Mode</label>
+                  <select id="tf-mode">
+                    <option value="Cbr">CBR (Constant Bit Rate)</option>
+                    <option value="Burst">Burst (On/Off)</option>
+                    <option value="MaxRate">MaxRate (Line Rate)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>Target Rate (Mbps)</label>
+                  <input type="number" id="tf-mbps" value="10" min="0.1" step="0.5" />
+                </div>
+                <div class="form-row">
+                  <label>Payload Size (bytes, &ge;24)</label>
+                  <input type="number" id="tf-size" value="1200" min="24" max="65000" />
+                </div>
+                <div class="form-row">
+                  <label>Duration (ms, blank = continuous)</label>
+                  <input type="number" id="tf-duration" placeholder="continuous" />
+                </div>
+                <div class="form-row checkbox-row">
+                  <label><input type="checkbox" id="tf-echo" /> Echo Loopback</label>
+                  <button class="btn btn-primary btn-sm" id="btn-tf-start" type="button">Start Traffic Flow</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Live Aggregate Throughput (DL / UL Mbps)</h2>
+              <div class="chart-legend">
+                <span class="legend-dl">DL Mbps</span>
+                <span class="legend-ul">UL Mbps</span>
+              </div>
+            </div>
+            <div class="card-body">
+              <canvas id="traffic-chart" width="600" height="190"></canvas>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Active &amp; Recent Traffic Flows</h2>
+            <span class="badge badge-neutral" id="flow-count-badge">0</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Flow ID</th>
+                  <th>DL Rate</th>
+                  <th>UL Rate</th>
+                  <th>TX Pkts</th>
+                  <th>RX Pkts</th>
+                  <th>Loss %</th>
+                  <th>OOO / Dup</th>
+                  <th>Avg RTT</th>
+                  <th>EN-DC Switches</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="flows-tbody">
+                <tr><td colspan="10" class="empty">No active traffic flows</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- PANEL 4: FAULT INJECTION -->
+      <section class="panel" id="panel-faults">
+        <div class="card">
+          <div class="card-header">
+            <h2>Quick Fault Presets (4-Layer Interceptor)</h2>
+            <div class="header-tools">
+              <button class="btn btn-ghost btn-sm" id="btn-toggle-custom-fault" type="button">+ Custom JSON Rule</button>
+              <button class="btn btn-danger btn-sm" id="btn-fault-clear" type="button">Clear All Rules</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="preset-grid">
+              <button class="btn btn-preset" data-preset="auth_bad_mac" type="button">Auth Bad MAC (AUTN)</button>
+              <button class="btn btn-preset" data-preset="nas_bad_mac" type="button">NAS Bad MAC (MAC-I)</button>
+              <button class="btn btn-preset" data-preset="s1setup_delay" type="button">Delay S1Setup 2000ms</button>
+              <button class="btn btn-preset" data-preset="reject_endc" type="button">Reject EN-DC (E-RAB Mod)</button>
+              <button class="btn btn-preset" data-preset="drop_icsr_once" type="button">Drop InitCtxSetup (1st Hit)</button>
+              <button class="btn btn-preset" data-preset="sctp_abort" type="button">Force SCTP ABORT</button>
+            </div>
+
+            <div class="custom-fault-box hidden" id="custom-fault-box">
+              <label>Custom FaultRule JSON</label>
+              <textarea id="custom-fault-json" rows="10"></textarea>
+              <div class="btn-row">
+                <button class="btn btn-primary btn-sm" id="btn-submit-custom-fault" type="button">Upsert Fault Rule</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Registered Fault Injection Rules</h2>
+            <span class="badge badge-neutral" id="fault-count-badge">0</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Rule ID</th>
+                  <th>Status</th>
+                  <th>Priority</th>
+                  <th>Hook Point</th>
+                  <th>Matcher</th>
+                  <th>Actions</th>
+                  <th>Matches / Applied</th>
+                  <th>Controls</th>
+                </tr>
+              </thead>
+              <tbody id="faults-tbody">
+                <tr><td colspan="8" class="empty">No fault injection rules configured (zero-overhead fast path active)</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

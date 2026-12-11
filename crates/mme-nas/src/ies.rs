@@ -1198,9 +1198,11 @@ impl ProtocolConfigurationOptions {
 pub struct EpsNetworkFeatureSupport {
     /// Octet 3 flags (`IMS VoPS`, `EMC BS`, `EPC-LCS`, `CS-LCS`, `ESR PS`, `ERwoPDN`, `CP CIoT`).
     pub octet1: u8,
-    /// Octet 4 bit 1 (`RestrictDCNR`): `false` (`0`) allows EN-DC with NR, `true` (`1`) restricts it.
+    /// Octet 4 bit 6 (`RestrictDCNR`, mask `0x20` per TS 24.301 Table 9.9.3.12A.1):
+    /// `false` (`0`) allows EN-DC with NR, `true` (`1`) restricts it.
     pub restrict_dcnr: bool,
-    /// Octet 4 bits 2..8 (`IWK N26`, `15 bearers`, `ePCO`, `HC-CP CIoT`, `S1-U data`, `UP CIoT`, `RestrictEC`).
+    /// Octet 4 remaining feature bits (mask `!0x20`: `UP CIoT`, `S1-U data`, `HC-CP CIoT`, `ePCO`,
+    /// `RestrictEC`, `IWK N26`, `15 bearers`).
     pub octet2_upper: u8,
     /// Whether octet 4 is serialized on the wire (always `true` when `restrict_dcnr` or `octet2_upper != 0`).
     pub has_octet2: bool,
@@ -1210,7 +1212,7 @@ impl EpsNetworkFeatureSupport {
     /// IEI tag (`0x64`).
     pub const IEI: u8 = 0x64;
 
-    /// Constructs a Rel-15/16 `EPS Network Feature Support` with explicit `RestrictDCNR` bit in octet 2.
+    /// Constructs a Rel-15/16 `EPS Network Feature Support` with explicit `RestrictDCNR` bit in octet 4 (bit 6, `0x20`).
     pub const fn rel15(restrict_dcnr: bool) -> Self {
         Self {
             octet1: 0,
@@ -1223,7 +1225,7 @@ impl EpsNetworkFeatureSupport {
     /// Encodes value octets (1 or 2 bytes).
     pub fn to_bytes(&self) -> Vec<u8> {
         if self.has_octet2 || self.restrict_dcnr || self.octet2_upper != 0 {
-            let o2 = (self.octet2_upper & 0xFE) | u8::from(self.restrict_dcnr);
+            let o2 = (self.octet2_upper & !0x20) | if self.restrict_dcnr { 0x20 } else { 0x00 };
             vec![self.octet1, o2]
         } else {
             vec![self.octet1]
@@ -1241,8 +1243,8 @@ impl EpsNetworkFeatureSupport {
             }),
             2 => Ok(Self {
                 octet1: bytes[0],
-                restrict_dcnr: (bytes[1] & 0x01) != 0,
-                octet2_upper: bytes[1] & 0xFE,
+                restrict_dcnr: (bytes[1] & 0x20) != 0,
+                octet2_upper: bytes[1] & !0x20,
                 has_octet2: true,
             }),
             other => Err(NasError::InvalidLength {

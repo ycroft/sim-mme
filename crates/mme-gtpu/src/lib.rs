@@ -12,8 +12,8 @@ pub mod packet;
 pub mod tunnel;
 
 pub use engine::{
-    ErrorIndicationEvent, FlowStatsSnapshot, GtpuUserPlane, RateMode, TrafficFlowConfig,
-    TrafficProtocol, UplinkPacket, MAX_FLOW_PAYLOAD_SIZE,
+    ErrorIndicationEvent, FlowStatsSnapshot, GtpuPcapMirrorFn, GtpuUserPlane, RateMode,
+    TrafficFlowConfig, TrafficProtocol, UplinkPacket, MAX_FLOW_PAYLOAD_SIZE,
 };
 pub use error::GtpuError;
 pub use packet::{

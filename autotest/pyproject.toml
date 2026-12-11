@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mme-simulator-autotest"
+version = "0.1.0"
+description = "Layer 2 Real-eNodeB automated pytest framework for mme-simulator"
+requires-python = ">=3.10"
+dependencies = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+    "websockets>=13.0",
+    "pydantic>=2.7",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+serial = ["pyserial>=3.5"]
+reporting = ["allure-pytest>=2.13", "pytest-html>=4.1"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+pythonpath = ["."]
+testpaths = ["cases"]
+addopts = "-ra --strict-markers"
+markers = [
+    "unit: Self-contained unit tests for the autotest framework using a local mock server",
+    "smoke: S1 Setup + single UE 4G attach + basic user-plane ICMP/UDP traffic check",
+    "signaling: 4G NAS/S1AP signaling procedures (Idle Release, Paging, Service Req, TAU, Dedicated Bearer, Reset)",
+    "security: EPS AKA security algorithm matrix (EEA0..3 x EIA0..3) and SQN resynchronization",
+    "endc: 5G NSA EN-DC Option 3x SCG addition/release, E-RAB Modification Indication, RestrictDCNR",
+    "mobility: X2 Handover PathSwitch and S1 Handover mobility procedures",
+    "throughput: High-throughput CBR/Burst/MaxRate GTP-U traffic and multi-QCI validation",
+    "fault: Fault injection engine verification and eNodeB resilience/recovery tests",
+    "soak: Long-running attach/release and continuous traffic soak stability tests",
+]

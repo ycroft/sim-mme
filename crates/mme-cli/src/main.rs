@@ -1,24 +1,99 @@
-//! `mme-sim` — Main CLI entry point for the 3GPP LTE / 5G-NSA MME Simulator.
+//! `mme-sim` — Main CLI entry point for the 3GPP LTE / 5G-NSA (EN-DC Option 3x) MME Simulator.
 
+mod tshark_matrix;
+
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use mme_api::spawn_api_server;
 use mme_common::{
-    decode_fixed_hex, write_subscribers_csv, AuthAlgorithm, CommonError, Imsi, MmeConfig, Qci,
-    SubscriberRecord, SubscriberStore,
+    decode_fixed_hex, write_subscribers_csv, AuthAlgorithm, CommonError, Imsi, MmeConfig, PlmnId,
+    Qci, SctpBackend, SubscriberRecord, SubscriberStore, Teid,
 };
+use mme_core::MmeEngine;
+use mme_gtpu::{
+    parse_ipv4_icmp_echo, parse_ipv4_udp_packet, GtpuMessageType, GtpuPacket, GtpuUserPlane,
+    MmetProbeHeader, GTPU_PORT,
+};
+use mme_nas::NasPdu as NasWirePdu;
+use mme_s1ap::{Cause, CauseRadioNetwork, IeValue, S1apIe, S1apPdu};
+use mme_sim_enb::{
+    AttachSummary, GtpuPeerStats, SimEnbClient, SimEnbConfig, SimGtpuPeer, SimUe, SimUeConfig,
+    ALL_EEA_MASK, ALL_EIA_MASK, DEFAULT_IMEISV, DEFAULT_NR_SEC_CAP,
+};
+use mme_transport::{
+    IpPacketCarrier, RawSocketCarrier, SctpChunk, SctpListener, SctpPacket, UdpEncapCarrier,
+    UserspaceSctpClient, UserspaceSctpConfig, UserspaceSctpListener, S1AP_PPID,
+};
+use serde::Serialize;
 use thiserror::Error;
-use tracing::{error, info};
+use tokio::sync::watch;
+use tracing::{error, info, warn};
+
+use crate::tshark_matrix::{
+    attach_gtpu_pcap_mirror, build_tshark_matrix, generate_e2e_pcapng, MatrixError,
+};
 
 #[derive(Debug, Error)]
 enum CliError {
     #[error(transparent)]
     Common(#[from] CommonError),
 
+    #[error("MME core error: {0}")]
+    Core(Box<mme_core::CoreError>),
+
+    #[error("API server error: {0}")]
+    Api(#[from] mme_api::ApiError),
+
+    #[error("transport error: {0}")]
+    Transport(#[from] mme_transport::TransportError),
+
+    #[error("GTP-U error: {0}")]
+    Gtpu(#[from] mme_gtpu::GtpuError),
+
+    #[error("S1AP codec error: {0}")]
+    S1ap(#[from] mme_s1ap::S1apError),
+
+    #[error("NAS codec error: {0}")]
+    Nas(#[from] mme_nas::NasError),
+
+    #[error("sim-enb error: {0}")]
+    SimEnb(Box<mme_sim_enb::SimEnbError>),
+
+    #[error("tshark matrix error: {0}")]
+    Matrix(Box<MatrixError>),
+
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
     #[error("invalid argument '{arg}': {reason}")]
     InvalidArg { arg: &'static str, reason: String },
+}
+
+impl From<mme_core::CoreError> for CliError {
+    fn from(err: mme_core::CoreError) -> Self {
+        Self::Core(Box::new(err))
+    }
+}
+
+impl From<mme_sim_enb::SimEnbError> for CliError {
+    fn from(err: mme_sim_enb::SimEnbError) -> Self {
+        Self::SimEnb(Box::new(err))
+    }
+}
+
+impl From<MatrixError> for CliError {
+    fn from(err: MatrixError) -> Self {
+        Self::Matrix(Box::new(err))
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -44,8 +119,17 @@ enum Commands {
     /// Local HSS subscriber database management tools
     Hss(HssArgs),
 
-    /// Start the MME simulator runtime
+    /// Start the production MME simulator runtime (S1-MME + S1-U + REST/WS/Prometheus/Web UI)
     Run(RunArgs),
+
+    /// Run a virtual eNB/SgNB + USIM client against a live `mme-sim run` server
+    SimEnb(Box<SimEnbArgs>),
+
+    /// Protocol codec inspection tools (`s1ap`, `nas`, `gtpu`, `sctp`)
+    Codec(CodecArgs),
+
+    /// Generate live Rust-encoded PDU verification vectors (and optional E2E `.pcapng`) for Wireshark `tshark`
+    DumpTsharkMatrix(DumpTsharkMatrixArgs),
 }
 
 #[derive(Debug, Args)]
@@ -55,11 +139,161 @@ struct CheckConfigArgs {
     config: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliSctpBackend {
+    /// RFC 6951-style SCTP-over-UDP carrier (zero privileges on Windows & Linux)
+    UdpEncap,
+    /// Direct IPPROTO_SCTP (132) IPv4 raw socket (requires root/Administrator)
+    Raw,
+}
+
+impl std::fmt::Display for CliSctpBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UdpEncap => f.write_str("udp-encap"),
+            Self::Raw => f.write_str("raw"),
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 struct RunArgs {
     /// Path to MME TOML configuration file
     #[arg(long, short = 'c', default_value = "config/mme.toml")]
     config: PathBuf,
+
+    /// Override HTTP Control API / Web UI bind address (e.g., 127.0.0.1:8080)
+    #[arg(long)]
+    api_bind: Option<SocketAddr>,
+
+    /// Override S1-MME SCTP bind address (e.g., 127.0.0.1:36412)
+    #[arg(long)]
+    s1mme_bind: Option<SocketAddr>,
+
+    /// Override S1-U GTPv1-U UDP bind address (e.g., 127.0.0.1:2152)
+    #[arg(long)]
+    s1u_bind: Option<SocketAddr>,
+
+    /// Override S1-MME userspace SCTP carrier backend (`udp-encap` or `raw`)
+    #[arg(long, value_enum)]
+    sctp_backend: Option<CliSctpBackend>,
+
+    /// Enable or disable the embedded Web Console (`true` or `false`)
+    #[arg(long, action = clap::ArgAction::Set)]
+    web_ui: Option<bool>,
+
+    /// Override PCAPNG capture output directory
+    #[arg(long)]
+    pcap_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum SimEnbScenario {
+    /// S1 Setup + Initial Attach (EPS AKA + NAS Security + Default Bearer)
+    Attach,
+    /// S1 Setup + Initial Attach + 5G NSA EN-DC Option 3x Bearer Split (`E-RABModificationIndication`)
+    Endc,
+    /// Full lifecycle: S1 Setup + Attach + EN-DC Option 3x + UE Context Release + Service Request + MO Detach
+    Full,
+}
+
+#[derive(Debug, Args)]
+struct SimEnbArgs {
+    /// Target MME S1-MME UDP-encapsulated SCTP address (e.g., 127.0.0.1:36412)
+    #[arg(long, default_value = "127.0.0.1:36412")]
+    mme: SocketAddr,
+
+    /// Target MME S1-U GTPv1-U UDP port
+    #[arg(long, default_value_t = GTPU_PORT)]
+    mme_gtpu_port: u16,
+
+    /// Subscriber IMSI (must exist in the MME local HSS)
+    #[arg(long, default_value = "001010000000001")]
+    imsi: String,
+
+    /// 128-bit subscriber key Ki (32 hex chars)
+    #[arg(long, default_value = "465b5ce8b199b49faa5f0a2ee238a6bc")]
+    k: String,
+
+    /// 128-bit operator key OPc (32 hex chars)
+    #[arg(long, default_value = "cd63cb71954a9f4e48a5994e37a02baf")]
+    opc: String,
+
+    /// 16-bit AMF (4 hex chars)
+    #[arg(long, default_value = "8000")]
+    amf: String,
+
+    /// Initial UE 48-bit SQN
+    #[arg(long, default_value_t = 0)]
+    sqn: u64,
+
+    /// Serving PLMN (MCC-MNC, e.g., 001-01)
+    #[arg(long, default_value = "001-01")]
+    plmn: String,
+
+    /// Tracking Area Code
+    #[arg(long, default_value_t = 1)]
+    tac: u16,
+
+    /// 20-bit Macro eNB ID
+    #[arg(long, default_value_t = 0x00102)]
+    enb_id: u32,
+
+    /// eNB display name advertised in S1SetupRequest
+    #[arg(long, default_value = "SimMeNB-CLI")]
+    enb_name: String,
+
+    /// Scenario to execute (`attach`, `endc`, or `full`)
+    #[arg(long, value_enum, default_value_t = SimEnbScenario::Endc)]
+    scenario: SimEnbScenario,
+
+    /// Duration in milliseconds to hold traffic/echo observation windows (`0` to skip wait)
+    #[arg(long, default_value_t = 250)]
+    traffic_ms: u64,
+}
+
+#[derive(Debug, Args)]
+struct CodecArgs {
+    #[command(subcommand)]
+    command: CodecCommands,
+}
+
+#[derive(Debug, Subcommand)]
+enum CodecCommands {
+    /// Decode a hex-encoded S1AP, NAS, GTP-U, or SCTP PDU
+    Decode(CodecDecodeArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum CodecLayer {
+    S1ap,
+    Nas,
+    Gtpu,
+    Sctp,
+}
+
+#[derive(Debug, Args)]
+struct CodecDecodeArgs {
+    /// Protocol layer (`s1ap`, `nas`, `gtpu`, `sctp`)
+    #[arg(long, value_enum)]
+    layer: CodecLayer,
+
+    /// Hex-encoded PDU bytes (whitespace, colons, and optional `0x` prefix are tolerated)
+    #[arg(long)]
+    hex: String,
+}
+
+#[derive(Debug, Args)]
+struct DumpTsharkMatrixArgs {
+    /// Output path for the JSON vector manifest consumed by `scripts/tshark_cross_verify.py`
+    #[arg(long, short = 'o')]
+    out: PathBuf,
+
+    /// Optional output path to also generate a live 3-interface E2E `.pcapng` capture
+    #[arg(long)]
+    pcap_out: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -161,6 +395,42 @@ fn format_list<T: ToString>(items: &[T]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn parse_plmn_arg(raw: &str) -> Result<PlmnId, CliError> {
+    let trimmed = raw.trim();
+    if let Some((mcc, mnc)) = trimmed.split_once('-') {
+        return Ok(PlmnId::parse(mcc, mnc)?);
+    }
+    if trimmed.len() == 5 || trimmed.len() == 6 {
+        return Ok(PlmnId::parse(&trimmed[..3], &trimmed[3..])?);
+    }
+    Err(CliError::InvalidArg {
+        arg: "--plmn",
+        reason: format!("expected MCC-MNC (e.g. '001-01'), got '{raw}'"),
+    })
+}
+
+fn parse_flexible_hex(raw: &str) -> Result<Vec<u8>, CliError> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let cleaned: String = stripped
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ':' && *c != '-' && *c != '_')
+        .collect();
+    if cleaned.is_empty() {
+        return Err(CliError::InvalidArg {
+            arg: "--hex",
+            reason: "hex payload cannot be empty".to_string(),
+        });
+    }
+    hex::decode(&cleaned).map_err(|e| CliError::InvalidArg {
+        arg: "--hex",
+        reason: format!("invalid hex string: {e}"),
+    })
 }
 
 fn cmd_check_config(args: &CheckConfigArgs) -> Result<(), CliError> {
@@ -299,39 +569,613 @@ fn cmd_hss_generate(args: &HssGenerateArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-fn cmd_run(args: &RunArgs) -> Result<(), CliError> {
-    let cfg = MmeConfig::from_file(&args.config)?;
+async fn cmd_run(args: &RunArgs) -> Result<(), CliError> {
+    let mut cfg = MmeConfig::from_file(&args.config)?;
     let subs_path = resolve_subscribers_path(&args.config, &cfg.subscribers.file);
     let store = SubscriberStore::from_csv(&subs_path)?;
+    let subscribers: Vec<SubscriberRecord> = store.iter().cloned().collect();
+
+    // Apply CLI overrides before binding sockets
+    let requested_api_bind = args.api_bind.unwrap_or(cfg.api.bind_addr);
+    let requested_s1mme_bind = args
+        .s1mme_bind
+        .unwrap_or_else(|| SocketAddr::new(cfg.s1_mme.bind_addr, cfg.s1_mme.port));
+    let requested_s1u_bind = args
+        .s1u_bind
+        .unwrap_or_else(|| SocketAddr::new(cfg.s1_u.bind_addr, cfg.s1_u.port));
+
+    if let Some(web_ui) = args.web_ui {
+        cfg.api.enable_web_ui = web_ui;
+    }
+    if let Some(pcap_dir) = &args.pcap_dir {
+        cfg.pcap.output_dir = pcap_dir.clone();
+    }
+
+    // Resolve SCTP backend (CLI flag takes precedence over config file)
+    let resolved_backend = match args.sctp_backend {
+        Some(b) => b,
+        None => match cfg.s1_mme.sctp_backend {
+            SctpBackend::UserspaceRaw => CliSctpBackend::Raw,
+            SctpBackend::Memory => CliSctpBackend::UdpEncap,
+            SctpBackend::UserspaceNpcap => {
+                return Err(CliError::InvalidArg {
+                    arg: "--sctp-backend",
+                    reason: "config selects 'userspace_npcap' which requires runtime wpcap.dll; pass --sctp-backend udp-encap or --sctp-backend raw".to_string(),
+                });
+            }
+            SctpBackend::Lksctp => {
+                return Err(CliError::InvalidArg {
+                    arg: "--sctp-backend",
+                    reason: "config selects 'lksctp'; pass --sctp-backend udp-encap or --sctp-backend raw on this build".to_string(),
+                });
+            }
+        },
+    };
+
+    // 1. Bind S1-U GTPv1-U user plane
+    let gtpu = Arc::new(GtpuUserPlane::bind(requested_s1u_bind).await?);
+    let actual_s1u_addr = gtpu.local_addr()?;
+    cfg.s1_u.bind_addr = actual_s1u_addr.ip();
+    cfg.s1_u.port = actual_s1u_addr.port();
+
+    // 2. Bind S1-MME Userspace SCTP carrier & listener
+    let sctp_cfg = UserspaceSctpConfig {
+        outbound_streams: cfg.s1_mme.outbound_streams,
+        inbound_streams: cfg.s1_mme.inbound_streams,
+        heartbeat_interval: Duration::from_millis(cfg.s1_mme.heartbeat_interval_ms.max(1000)),
+        ..UserspaceSctpConfig::default()
+    };
+
+    let carrier: Arc<dyn IpPacketCarrier> = match resolved_backend {
+        CliSctpBackend::UdpEncap => Arc::new(UdpEncapCarrier::bind(requested_s1mme_bind).await?),
+        CliSctpBackend::Raw => {
+            let v4 = match requested_s1mme_bind {
+                SocketAddr::V4(v4) => v4,
+                SocketAddr::V6(_) => {
+                    return Err(CliError::InvalidArg {
+                        arg: "--s1mme-bind",
+                        reason: "raw SCTP backend currently requires an IPv4 bind address"
+                            .to_string(),
+                    });
+                }
+            };
+            Arc::new(RawSocketCarrier::bind(v4)?)
+        }
+    };
+    let listener = UserspaceSctpListener::bind(carrier, sctp_cfg)?;
+    let actual_s1mme_addr = listener.local_addr();
+    cfg.s1_mme.bind_addr = actual_s1mme_addr.ip();
+    cfg.s1_mme.port = actual_s1mme_addr.port();
+
+    // Keep cfg.api.bind_addr valid for MmeEngine::new (if user passed port 0, set placeholder before spawn)
+    cfg.api.bind_addr = if requested_api_bind.port() == 0 {
+        SocketAddr::new(requested_api_bind.ip(), 8080)
+    } else {
+        requested_api_bind
+    };
+
+    // 3. Initialize MmeEngine and wire GTP-U -> PCAPNG mirror
+    let engine = MmeEngine::new(cfg.clone(), subscribers, Arc::clone(&gtpu))?;
+    attach_gtpu_pcap_mirror(&gtpu, Arc::clone(engine.pcap()));
+
+    // 4. Spawn S1-MME signaling loop and Control API / Web UI / Metrics server
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let (actual_api_addr, mut api_handle) = spawn_api_server(
+        Arc::clone(&engine),
+        requested_api_bind,
+        cfg.api.enable_web_ui,
+        shutdown_rx.clone(),
+    )
+    .await?;
+
+    let serve_engine = Arc::clone(&engine);
+    let mut s1mme_handle = tokio::spawn(async move {
+        serve_engine
+            .serve_listener(Box::new(listener), shutdown_rx)
+            .await
+    });
+
+    // 5. Print clean startup banner
+    let api_host = format_display_host(actual_api_addr);
+    let web_ui_str = if cfg.api.enable_web_ui {
+        format!("http://{api_host}/")
+    } else {
+        "disabled (--web-ui false)".to_string()
+    };
+
+    println!("========================================================================");
+    println!(
+        "  mme-sim v{} — 3GPP LTE / 5G-NSA (EN-DC Option 3x) MME Simulator",
+        mme_common::VERSION
+    );
+    println!("========================================================================");
+    println!(
+        "  MME Identity : {} | PLMN={} | MMEGI={:#06x} | MMEC={:#04x} | Subscribers={}",
+        cfg.mme.name,
+        cfg.mme.plmn,
+        cfg.mme.mmegi,
+        cfg.mme.mmec,
+        engine.hss().len(),
+    );
+    println!("  API          : http://{api_host}/api/v1/health");
+    println!("  Web UI       : {web_ui_str}");
+    println!("  Metrics      : http://{api_host}/metrics");
+    println!("  WebSocket    : ws://{api_host}/api/v1/ws/events");
+    println!("  S1-MME       : {actual_s1mme_addr} (backend={resolved_backend})");
+    println!(
+        "  S1-U         : {actual_s1u_addr} (UE CIDR={}, MTU={})",
+        cfg.s1_u.ue_ipv4_cidr, cfg.s1_u.mtu
+    );
+    println!(
+        "  PCAP Dir     : {} (gtpu_mode={})",
+        cfg.pcap.output_dir.display(),
+        cfg.pcap.gtpu_mode
+    );
+    println!("========================================================================");
+    println!("  Ready. Press Ctrl+C to shut down gracefully.");
 
     info!(
-        mme_name = %cfg.mme.name,
-        plmn = %cfg.mme.plmn,
-        s1_mme = %format!("{}:{}", cfg.s1_mme.bind_addr, cfg.s1_mme.port),
-        sctp_backend = %cfg.s1_mme.sctp_backend,
-        s1_u = %format!("{}:{}", cfg.s1_u.bind_addr, cfg.s1_u.port),
-        subscribers = store.len(),
-        "Validated MME configuration and local HSS subscriber store"
+        api = %actual_api_addr,
+        s1_mme = %actual_s1mme_addr,
+        s1_u = %actual_s1u_addr,
+        backend = %resolved_backend,
+        web_ui = cfg.api.enable_web_ui,
+        "MME simulator runtime started"
     );
-    info!(
-        core = mme_core::health_status(),
-        api = mme_api::health_status(),
-        sim_enb = mme_sim_enb::health_status(),
-        "Workspace subsystem status"
-    );
-    println!(
-        "mme-sim v{} [M0 milestone]: config '{}' and {} subscribers validated successfully.",
-        mme_common::VERSION,
-        args.config.display(),
-        store.len()
-    );
-    println!(
-        "Runtime S1-MME / S1-U actor orchestration will be enabled in M1+; exiting cleanly."
-    );
+
+    // 6. Wait for Ctrl+C or unexpected task exit
+    let mut api_finished = false;
+    let mut s1mme_finished = false;
+
+    tokio::select! {
+        sig = tokio::signal::ctrl_c() => {
+            if let Err(err) = sig {
+                warn!(error = %err, "Failed to install Ctrl+C signal handler");
+            }
+            info!("Shutdown signal (Ctrl+C) received; stopping MME simulator...");
+            println!("\nShutting down MME simulator gracefully...");
+        }
+        res = &mut api_handle => {
+            api_finished = true;
+            match res {
+                Ok(Ok(())) => info!("Control API server exited"),
+                Ok(Err(err)) => error!(error = %err, "Control API server exited with error"),
+                Err(err) => error!(error = %err, "Control API server task panicked"),
+            }
+        }
+        res = &mut s1mme_handle => {
+            s1mme_finished = true;
+            match res {
+                Ok(Ok(())) => info!("S1-MME listener exited"),
+                Ok(Err(err)) => error!(error = %err, "S1-MME listener exited with error"),
+                Err(err) => error!(error = %err, "S1-MME listener task panicked"),
+            }
+        }
+    }
+
+    // 7. Graceful shutdown
+    let _ = shutdown_tx.send(true);
+
+    // Flush any active PCAPNG sessions cleanly before exit
+    for session in engine.pcap().active_sessions() {
+        match engine.pcap().stop_session(&session.id).await {
+            Ok(stats) => info!(
+                session_id = %session.id,
+                path = %stats.path.display(),
+                packets = stats.total_packets(),
+                "Flushed active PCAPNG session on shutdown"
+            ),
+            Err(err) => warn!(
+                session_id = %session.id,
+                error = %err,
+                "Failed to flush PCAPNG session on shutdown"
+            ),
+        }
+    }
+
+    if !api_finished {
+        let _ = tokio::time::timeout(Duration::from_secs(5), api_handle).await;
+    }
+    if !s1mme_finished {
+        let _ = tokio::time::timeout(Duration::from_secs(5), s1mme_handle).await;
+    }
+
+    gtpu.shutdown().await;
+    info!("MME simulator shutdown complete");
+    println!("MME simulator stopped cleanly.");
     Ok(())
 }
 
-fn main() -> ExitCode {
+fn format_display_host(addr: SocketAddr) -> String {
+    if addr.ip().is_unspecified() {
+        format!("127.0.0.1:{}", addr.port())
+    } else {
+        addr.to_string()
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct SimEnbResultSummary {
+    scenario: SimEnbScenario,
+    mme_addr: SocketAddr,
+    mme_name: Option<String>,
+    imsi: String,
+    attach: AttachSummary,
+    gtpu_echo_ok: bool,
+    endc_modified_erabs: Option<usize>,
+    context_released: bool,
+    service_request_ok: bool,
+    detached: bool,
+    menb_gtpu_stats: GtpuPeerStats,
+    sgnb_gtpu_stats: Option<GtpuPeerStats>,
+}
+
+async fn bind_sim_gtpu_peer_preferred(
+    preferred_ip: Ipv4Addr,
+    echo_loopback: bool,
+) -> Result<SimGtpuPeer, CliError> {
+    let preferred = SocketAddr::V4(SocketAddrV4::new(preferred_ip, GTPU_PORT));
+    match SimGtpuPeer::bind(preferred, echo_loopback).await {
+        Ok(peer) => Ok(peer),
+        Err(err) => {
+            warn!(
+                preferred = %preferred,
+                error = %err,
+                "Could not bind standard GTP-U port 2152; falling back to ephemeral loopback port"
+            );
+            Ok(SimGtpuPeer::bind_loopback(echo_loopback).await?)
+        }
+    }
+}
+
+async fn cmd_sim_enb(args: &SimEnbArgs) -> Result<(), CliError> {
+    let imsi = Imsi::new(&args.imsi)?;
+    let k = decode_fixed_hex::<16>(&args.k, "k")?;
+    let opc = decode_fixed_hex::<16>(&args.opc, "opc")?;
+    let amf = decode_fixed_hex::<2>(&args.amf, "amf")?;
+    let plmn = parse_plmn_arg(&args.plmn)?;
+
+    let menb_peer = bind_sim_gtpu_peer_preferred(Ipv4Addr::new(127, 0, 0, 2), true).await?;
+    let sgnb_peer = match args.scenario {
+        SimEnbScenario::Attach => None,
+        SimEnbScenario::Endc | SimEnbScenario::Full => {
+            Some(bind_sim_gtpu_peer_preferred(Ipv4Addr::new(127, 0, 0, 3), true).await?)
+        }
+    };
+
+    let bind_ip = match args.mme {
+        SocketAddr::V4(v4) if v4.ip().is_loopback() => SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            0,
+        )),
+        SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => {
+            return Err(CliError::InvalidArg {
+                arg: "--mme",
+                reason: "IPv6 MME S1-MME target not yet supported in sim-enb".to_string(),
+            });
+        }
+    };
+
+    let carrier = UdpEncapCarrier::bind(bind_ip).await?;
+    let assoc = UserspaceSctpClient::connect(
+        Arc::new(carrier),
+        args.mme,
+        UserspaceSctpConfig::default(),
+    )
+    .await?;
+
+    let enb_cfg = SimEnbConfig::macro_default(plmn, args.enb_id, args.tac)
+        .with_enb_name(&args.enb_name)
+        .with_mme_gtpu_port(args.mme_gtpu_port);
+    let mut client = SimEnbClient::new(enb_cfg, Box::new(assoc), menb_peer);
+
+    // 1. S1 Setup
+    let s1_resp = client.s1_setup().await?;
+
+    // 2. Initial Attach
+    let ue_cfg = SimUeConfig {
+        imsi: imsi.clone(),
+        auth_algo: AuthAlgorithm::Milenage,
+        k,
+        opc: Some(opc),
+        amf,
+        sqn: args.sqn,
+        dcnr_capable: true,
+        supported_eea: ALL_EEA_MASK,
+        supported_eia: ALL_EIA_MASK,
+        apn: "internet".to_string(),
+        nr_security_cap: Some(DEFAULT_NR_SEC_CAP),
+        imeisv: Some(DEFAULT_IMEISV.to_string()),
+    };
+    let enb_ue_id = client.allocate_enb_ue_s1ap_id()?;
+    let mut ue = SimUe::new(ue_cfg, enb_ue_id, Teid(0x1100_0001));
+    let attach = client.attach_ue(&mut ue).await?;
+
+    // Probe MME GTP-U liveness with Echo Request
+    let gtpu_echo_target = SocketAddr::new(attach.mme_ul_addr.ip(), args.mme_gtpu_port);
+    let gtpu_echo_ok = client
+        .menb_gtpu()
+        .send_echo_request(gtpu_echo_target)
+        .await
+        .is_ok();
+
+    if args.traffic_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(args.traffic_ms)).await;
+    }
+
+    // 3. EN-DC Option 3x bearer split (if requested)
+    let mut endc_modified_erabs = None;
+    if let Some(sgnb) = &sgnb_peer {
+        let mod_conf = client
+            .trigger_endc_option3x(&mut ue, sgnb, Teid(0x5500_0001))
+            .await?;
+        endc_modified_erabs = Some(
+            mod_conf
+                .e_rabs_modified
+                .as_ref()
+                .map(Vec::len)
+                .unwrap_or(0),
+        );
+        if args.traffic_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(args.traffic_ms)).await;
+        }
+    }
+
+    // 4. Full lifecycle (Release -> Service Request -> MO Detach)
+    let mut context_released = false;
+    let mut service_request_ok = false;
+    let mut detached = false;
+    if args.scenario == SimEnbScenario::Full {
+        client
+            .release_ue_context(&mut ue, Cause::RadioNetwork(CauseRadioNetwork::UserInactivity))
+            .await?;
+        context_released = true;
+
+        client.service_request(&mut ue).await?;
+        service_request_ok = true;
+
+        client.detach_ue(&mut ue, false).await?;
+        detached = true;
+    }
+
+    let menb_gtpu_stats = client.menb_gtpu().stats();
+    let sgnb_gtpu_stats = sgnb_peer.as_ref().map(SimGtpuPeer::stats);
+
+    if let Some(sgnb) = sgnb_peer {
+        sgnb.shutdown().await;
+    }
+    client.shutdown().await?;
+
+    let summary = SimEnbResultSummary {
+        scenario: args.scenario,
+        mme_addr: args.mme,
+        mme_name: s1_resp.mme_name,
+        imsi: imsi.to_string(),
+        attach,
+        gtpu_echo_ok,
+        endc_modified_erabs,
+        context_released,
+        service_request_ok,
+        detached,
+        menb_gtpu_stats,
+        sgnb_gtpu_stats,
+    };
+
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+fn decode_to_json(layer: CodecLayer, raw: &[u8]) -> Result<serde_json::Value, CliError> {
+    match layer {
+        CodecLayer::S1ap => {
+            let pdu = S1apPdu::decode(raw)?;
+            let mut embedded_nas = Vec::new();
+            for ie in pdu.ies() {
+                if let IeValue::Typed(S1apIe::NasPdu(nas)) = &ie.value {
+                    match NasWirePdu::decode(nas.as_bytes()) {
+                        Ok(decoded_nas) => embedded_nas.push(serde_json::json!({
+                            "ie_id": ie.id,
+                            "nas": decoded_nas,
+                        })),
+                        Err(err) => embedded_nas.push(serde_json::json!({
+                            "ie_id": ie.id,
+                            "nas_decode_error": err.to_string(),
+                        })),
+                    }
+                }
+            }
+            Ok(serde_json::json!({
+                "layer": "s1ap",
+                "byte_len": raw.len(),
+                "pdu_choice": pdu.choice(),
+                "procedure_code": pdu.procedure_code(),
+                "procedure": pdu.procedure(),
+                "criticality": pdu.criticality(),
+                "pdu": pdu,
+                "embedded_nas": embedded_nas,
+            }))
+        }
+        CodecLayer::Nas => {
+            let nas = NasWirePdu::decode(raw)?;
+            Ok(serde_json::json!({
+                "layer": "nas",
+                "byte_len": raw.len(),
+                "pdu": nas,
+            }))
+        }
+        CodecLayer::Gtpu => {
+            let pkt = GtpuPacket::decode(raw)?;
+            let parsed_body = match pkt.header.msg_type {
+                GtpuMessageType::EchoResponse => pkt
+                    .parse_echo_response()
+                    .ok()
+                    .and_then(|v| serde_json::to_value(v).ok()),
+                GtpuMessageType::ErrorIndication => pkt
+                    .parse_error_indication()
+                    .ok()
+                    .and_then(|v| serde_json::to_value(v).ok()),
+                GtpuMessageType::GPdu => {
+                    if let Ok(udp) = parse_ipv4_udp_packet(&pkt.payload) {
+                        let mmet = MmetProbeHeader::decode(udp.payload).ok().map(|m| {
+                            serde_json::json!({
+                                "flow_id": m.flow_id,
+                                "seq_no": m.seq_no,
+                                "tx_timestamp_ns": m.tx_timestamp_ns,
+                            })
+                        });
+                        Some(serde_json::json!({
+                            "inner_protocol": "ipv4/udp",
+                            "src_ip": udp.ipv4.src_ip,
+                            "dst_ip": udp.ipv4.dst_ip,
+                            "src_port": udp.src_port,
+                            "dst_port": udp.dst_port,
+                            "udp_payload_len": udp.payload.len(),
+                            "mmet_probe": mmet,
+                        }))
+                    } else if let Ok(icmp) = parse_ipv4_icmp_echo(&pkt.payload) {
+                        Some(serde_json::json!({
+                            "inner_protocol": "ipv4/icmp",
+                            "src_ip": icmp.ipv4.src_ip,
+                            "dst_ip": icmp.ipv4.dst_ip,
+                            "icmp_type": icmp.icmp_type,
+                            "identifier": icmp.identifier,
+                            "sequence": icmp.sequence,
+                            "payload_len": icmp.payload.len(),
+                        }))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            let ext_headers: Vec<serde_json::Value> = pkt
+                .header
+                .extension_headers
+                .iter()
+                .map(|ext| {
+                    serde_json::json!({
+                        "ext_type": format!("{:#04x}", ext.ext_type),
+                        "content_hex": hex::encode(&ext.content),
+                    })
+                })
+                .collect();
+
+            Ok(serde_json::json!({
+                "layer": "gtpu",
+                "byte_len": raw.len(),
+                "version": pkt.header.version,
+                "protocol_type": pkt.header.protocol_type,
+                "flags": format!("{:#04x}", pkt.header.flags_byte()),
+                "msg_type": pkt.header.msg_type,
+                "msg_type_u8": pkt.header.msg_type.as_u8(),
+                "length": pkt.header.length,
+                "teid": format!("{:#010x}", pkt.header.teid.value()),
+                "sequence_number": pkt.header.sequence_number,
+                "n_pdu_number": pkt.header.n_pdu_number,
+                "extension_headers": ext_headers,
+                "payload_len": pkt.payload.len(),
+                "payload_hex": hex::encode(&pkt.payload),
+                "parsed_body": parsed_body,
+            }))
+        }
+        CodecLayer::Sctp => {
+            let pkt = SctpPacket::decode(raw)?;
+            let chunks: Vec<serde_json::Value> = pkt
+                .chunks
+                .iter()
+                .map(|chunk| match chunk {
+                    SctpChunk::Data {
+                        immediate,
+                        unordered,
+                        beginning,
+                        ending,
+                        tsn,
+                        stream_id,
+                        ssn,
+                        ppid,
+                        user_data,
+                    } => {
+                        let decoded_s1ap = if *ppid == S1AP_PPID {
+                            S1apPdu::decode(user_data)
+                                .ok()
+                                .and_then(|p| serde_json::to_value(p).ok())
+                        } else {
+                            None
+                        };
+                        serde_json::json!({
+                            "type": "DATA",
+                            "flags": {
+                                "immediate": immediate,
+                                "unordered": unordered,
+                                "beginning": beginning,
+                                "ending": ending,
+                            },
+                            "tsn": tsn,
+                            "stream_id": stream_id,
+                            "ssn": ssn,
+                            "ppid": ppid,
+                            "user_data_len": user_data.len(),
+                            "user_data_hex": hex::encode(user_data),
+                            "decoded_s1ap": decoded_s1ap,
+                        })
+                    }
+                    other => serde_json::json!({
+                        "debug": format!("{other:?}"),
+                    }),
+                })
+                .collect();
+
+            Ok(serde_json::json!({
+                "layer": "sctp",
+                "byte_len": raw.len(),
+                "src_port": pkt.src_port,
+                "dst_port": pkt.dst_port,
+                "verification_tag": format!("{:#010x}", pkt.verification_tag),
+                "crc32c_valid": true,
+                "chunk_count": pkt.chunks.len(),
+                "chunks": chunks,
+            }))
+        }
+    }
+}
+
+fn cmd_codec_decode(args: &CodecDecodeArgs) -> Result<(), CliError> {
+    let raw = parse_flexible_hex(&args.hex)?;
+    let decoded = decode_to_json(args.layer, &raw)?;
+    println!("{}", serde_json::to_string_pretty(&decoded)?);
+    Ok(())
+}
+
+async fn cmd_dump_tshark_matrix(args: &DumpTsharkMatrixArgs) -> Result<(), CliError> {
+    let manifest = build_tshark_matrix()?;
+    if let Some(parent) = args.out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let json = serde_json::to_string_pretty(&manifest)?;
+    std::fs::write(&args.out, json)?;
+
+    let pcap_summary = if let Some(pcap_out) = &args.pcap_out {
+        Some(generate_e2e_pcapng(pcap_out).await?)
+    } else {
+        None
+    };
+
+    let output = serde_json::json!({
+        "manifest_path": args.out,
+        "counts": manifest.counts,
+        "pcap": pcap_summary,
+    });
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
     let cli = Cli::parse();
     init_tracing(&cli.log_level);
 
@@ -340,7 +1184,12 @@ fn main() -> ExitCode {
         Commands::Hss(hss) => match &hss.command {
             HssCommands::Generate(args) => cmd_hss_generate(args),
         },
-        Commands::Run(args) => cmd_run(args),
+        Commands::Run(args) => cmd_run(args).await,
+        Commands::SimEnb(args) => cmd_sim_enb(args).await,
+        Commands::Codec(codec) => match &codec.command {
+            CodecCommands::Decode(args) => cmd_codec_decode(args),
+        },
+        Commands::DumpTsharkMatrix(args) => cmd_dump_tshark_matrix(args).await,
     };
 
     match result {
@@ -422,5 +1271,140 @@ mod tests {
             },
             other => panic!("unexpected command variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn run_args_parse_all_overrides() {
+        let cli = Cli::try_parse_from([
+            "mme-sim",
+            "run",
+            "--config",
+            "config/mme.toml",
+            "--api-bind",
+            "127.0.0.1:9090",
+            "--s1mme-bind",
+            "127.0.0.1:36412",
+            "--s1u-bind",
+            "127.0.0.1:2152",
+            "--sctp-backend",
+            "udp-encap",
+            "--web-ui",
+            "false",
+            "--pcap-dir",
+            "./tmp_pcaps",
+        ])
+        .expect("CLI should parse all run flags");
+
+        match cli.command {
+            Commands::Run(args) => {
+                assert_eq!(args.config, PathBuf::from("config/mme.toml"));
+                assert_eq!(
+                    args.api_bind,
+                    Some("127.0.0.1:9090".parse().expect("addr"))
+                );
+                assert_eq!(
+                    args.s1mme_bind,
+                    Some("127.0.0.1:36412".parse().expect("addr"))
+                );
+                assert_eq!(
+                    args.s1u_bind,
+                    Some("127.0.0.1:2152".parse().expect("addr"))
+                );
+                assert_eq!(args.sctp_backend, Some(CliSctpBackend::UdpEncap));
+                assert_eq!(args.web_ui, Some(false));
+                assert_eq!(args.pcap_dir, Some(PathBuf::from("./tmp_pcaps")));
+            }
+            other => panic!("unexpected command variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sim_enb_and_codec_and_matrix_args_parse() {
+        let sim_cli = Cli::try_parse_from([
+            "mme-sim",
+            "sim-enb",
+            "--mme",
+            "127.0.0.1:36412",
+            "--mme-gtpu-port",
+            "2152",
+            "--imsi",
+            "001010000000001",
+            "--scenario",
+            "full",
+            "--traffic-ms",
+            "100",
+        ])
+        .expect("sim-enb CLI args should parse");
+        match sim_cli.command {
+            Commands::SimEnb(args) => {
+                assert_eq!(args.scenario, SimEnbScenario::Full);
+                assert_eq!(args.traffic_ms, 100);
+                assert_eq!(args.mme_gtpu_port, 2152);
+            }
+            other => panic!("unexpected command variant: {other:?}"),
+        }
+
+        let codec_cli = Cli::try_parse_from([
+            "mme-sim",
+            "codec",
+            "decode",
+            "--layer",
+            "s1ap",
+            "--hex",
+            "0011002d",
+        ])
+        .expect("codec decode CLI args should parse");
+        match codec_cli.command {
+            Commands::Codec(CodecArgs {
+                command: CodecCommands::Decode(args),
+            }) => {
+                assert_eq!(args.layer, CodecLayer::S1ap);
+                assert_eq!(args.hex, "0011002d");
+            }
+            other => panic!("unexpected command variant: {other:?}"),
+        }
+
+        let matrix_cli = Cli::try_parse_from([
+            "mme-sim",
+            "dump-tshark-matrix",
+            "--out",
+            "matrix.json",
+            "--pcap-out",
+            "capture.pcapng",
+        ])
+        .expect("dump-tshark-matrix CLI args should parse");
+        match matrix_cli.command {
+            Commands::DumpTsharkMatrix(args) => {
+                assert_eq!(args.out, PathBuf::from("matrix.json"));
+                assert_eq!(args.pcap_out, Some(PathBuf::from("capture.pcapng")));
+            }
+            other => panic!("unexpected command variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn codec_decode_handles_all_four_layers_from_tshark_matrix() {
+        let matrix = build_tshark_matrix().expect("build_tshark_matrix should succeed");
+        assert!(matrix.s1ap.len() >= 21, "expected >= 21 S1AP vectors");
+        assert!(matrix.nas.len() >= 15, "expected >= 15 NAS vectors");
+        assert!(matrix.gtpu.len() >= 8, "expected >= 8 GTP-U vectors");
+        assert!(matrix.sctp.len() >= 13, "expected >= 13 SCTP vectors");
+
+        let s1ap_bytes = parse_flexible_hex(&matrix.s1ap[0].hex).expect("hex");
+        let s1ap_json = decode_to_json(CodecLayer::S1ap, &s1ap_bytes).expect("decode s1ap");
+        assert_eq!(s1ap_json["procedure_code"], 17);
+
+        let nas_bytes = parse_flexible_hex(&matrix.nas[0].hex).expect("hex");
+        let nas_json = decode_to_json(CodecLayer::Nas, &nas_bytes).expect("decode nas");
+        assert_eq!(nas_json["layer"], "nas");
+
+        let gtpu_bytes = parse_flexible_hex(&matrix.gtpu[0].hex).expect("hex");
+        let gtpu_json = decode_to_json(CodecLayer::Gtpu, &gtpu_bytes).expect("decode gtpu");
+        assert_eq!(gtpu_json["msg_type_u8"], 1);
+
+        let sctp_bytes = parse_flexible_hex(&matrix.sctp[4].hex).expect("hex");
+        let sctp_json = decode_to_json(CodecLayer::Sctp, &sctp_bytes).expect("decode sctp");
+        assert_eq!(sctp_json["crc32c_valid"], true);
+        assert!(sctp_json["chunks"][0]["decoded_s1ap"].is_object());
     }
 }

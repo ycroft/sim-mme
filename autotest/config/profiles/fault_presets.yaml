@@ -1,0 +1,68 @@
+# Preset Fault Injection Rules matching crates/mme-fault/src/rule.rs schema
+presets:
+  auth_bad_mac_once:
+    id: "preset-auth-bad-mac-once"
+    enabled: true
+    priority: 100
+    hook_point: "dl_typed_s1ap"
+    matcher:
+      nas_msg_type: 82 # 0x52 Authentication Request
+      nth_hit:
+        from: 1
+        to: 1
+    actions:
+      - type: "auth_bad_mac"
+
+  delay_initial_context_setup_2s:
+    id: "preset-delay-ics-2s"
+    enabled: true
+    priority: 90
+    hook_point: "dl_typed_s1ap"
+    matcher:
+      s1ap_procedure_code: 9 # InitialContextSetup
+      s1ap_pdu_choice: "initiating"
+      nth_hit:
+        from: 1
+        to: 1
+    actions:
+      - type: "delay_ms"
+        min: 2000
+        max: 2000
+
+  drop_paging_once:
+    id: "preset-drop-paging-once"
+    enabled: true
+    priority: 80
+    hook_point: "dl_typed_s1ap"
+    matcher:
+      s1ap_procedure_code: 10 # Paging
+      nth_hit:
+        from: 1
+        to: 1
+    actions:
+      - type: "drop"
+
+  override_release_cause_radio_failure:
+    id: "preset-override-release-cause"
+    enabled: true
+    priority: 80
+    hook_point: "dl_typed_s1ap"
+    matcher:
+      s1ap_procedure_code: 23 # UEContextRelease
+      s1ap_pdu_choice: "initiating"
+    actions:
+      - type: "replace_s1ap_cause"
+        cause:
+          RadioNetwork: "RadioConnectionWithUeLost" # TS 36.413 index 21
+
+  sctp_abort_on_ue_release:
+    id: "preset-sctp-abort"
+    enabled: true
+    priority: 100
+    hook_point: "transport"
+    matcher:
+      nth_hit:
+        from: 1
+        to: 1
+    actions:
+      - type: "force_sctp_abort"

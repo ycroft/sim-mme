@@ -557,7 +557,15 @@ fn encode_chunk(chunk: &SctpChunk, out: &mut BytesMut) -> Result<(), TransportEr
     Ok(())
 }
 
+/// Encodes a single SCTP TLV parameter (`Type(2) | Length(2) | Value`) into a chunk body buffer.
+///
+/// Per RFC 4960 §3.2.1 / RFC 9260 §3.2.1, padding between consecutive variable-length TLVs is
+/// included in `Chunk Length`, while terminating padding after the **final** TLV in a chunk MUST
+/// NOT be included in `Chunk Length` (chunk-level [`put_padding_4`] pads the chunk on the wire).
+/// Aligning `out` to 4 bytes *before* writing each TLV pads only preceding TLVs and leaves the
+/// final TLV at its exact unpadded length.
 fn encode_tlv(tlv_type: u16, value: &[u8], out: &mut BytesMut) -> Result<(), TransportError> {
+    put_padding_4(out, out.len());
     let tlv_len = 4usize
         .checked_add(value.len())
         .ok_or_else(|| TransportError::InvalidPacket("TLV length overflow".to_string()))?;
@@ -568,7 +576,6 @@ fn encode_tlv(tlv_type: u16, value: &[u8], out: &mut BytesMut) -> Result<(), Tra
     out.put_u16(tlv_type);
     out.put_u16(tlv_len_u16);
     out.put_slice(value);
-    put_padding_4(out, tlv_len);
     Ok(())
 }
 
@@ -1158,6 +1165,191 @@ mod tests {
         bad_tlv[32..34].copy_from_slice(&PARAM_IPV4_ADDRESS.to_be_bytes());
         bad_tlv[34..36].copy_from_slice(&50u16.to_be_bytes()); // exceeds chunk
         assert!(SctpPacket::decode(&stamp(bad_tlv)).is_err());
+    }
+
+    #[test]
+    fn rfc4960_final_tlv_padding_excluded_from_chunk_length() {
+        // 1. INIT with single 2-byte Supported Address Types TLV (IPv4 = 0x0005):
+        //    Chunk Length = 4 (hdr) + 16 (fixed) + 6 (TLV) = 26 (NOT 28);
+        //    Wire packet = 12 (common hdr) + 28 (padded chunk) = 40.
+        let init_single = SctpPacket::new(
+            40000,
+            S1AP_PORT,
+            0,
+            vec![SctpChunk::Init {
+                initiate_tag: 0x1122_3344,
+                a_rwnd: 262_144,
+                num_outbound_streams: 16,
+                num_inbound_streams: 16,
+                initial_tsn: 1,
+                params: vec![TlvParam {
+                    param_type: PARAM_SUPPORTED_ADDR_TYPES,
+                    value: Bytes::from_static(&[0x00, 0x05]),
+                }],
+            }],
+        );
+        let wire = init_single.encode().expect("encode INIT");
+        assert_eq!(u16::from_be_bytes([wire[14], wire[15]]), 26);
+        assert_eq!(wire.len(), 12 + 28);
+        assert_eq!(&wire[wire.len() - 2..], &[0x00, 0x00]);
+        assert_eq!(SctpPacket::decode(&wire).expect("decode INIT"), init_single);
+
+        // 2. INIT with TWO unaligned TLVs:
+        //    TLV 1 (2B val -> 6B + 2B inter-TLV padding included in Chunk Length)
+        //    TLV 2 (1B val -> 5B, final TLV NOT padded inside Chunk Length)
+        //    Chunk Length = 4 + 16 + 6 + 2 + 5 = 33; wire packet = 12 + 36 = 48.
+        let init_two = SctpPacket::new(
+            40000,
+            S1AP_PORT,
+            0,
+            vec![SctpChunk::Init {
+                initiate_tag: 0x1122_3344,
+                a_rwnd: 262_144,
+                num_outbound_streams: 16,
+                num_inbound_streams: 16,
+                initial_tsn: 1,
+                params: vec![
+                    TlvParam {
+                        param_type: PARAM_SUPPORTED_ADDR_TYPES,
+                        value: Bytes::from_static(&[0x00, 0x05]),
+                    },
+                    TlvParam {
+                        param_type: 0x8001,
+                        value: Bytes::from_static(&[0xAB]),
+                    },
+                ],
+            }],
+        );
+        let wire = init_two.encode().expect("encode INIT two TLVs");
+        assert_eq!(u16::from_be_bytes([wire[14], wire[15]]), 33);
+        assert_eq!(wire.len(), 12 + 36);
+        assert_eq!(&wire[wire.len() - 3..], &[0x00, 0x00, 0x00]);
+        assert_eq!(
+            SctpPacket::decode(&wire).expect("decode INIT two TLVs"),
+            init_two
+        );
+
+        // 3. INIT-ACK with 13-byte State Cookie (no extra TLVs):
+        //    Chunk Length = 4 + 16 + 4 + 13 = 37; wire packet = 12 + 40 = 52.
+        let init_ack = SctpPacket::new(
+            S1AP_PORT,
+            40000,
+            0x1122_3344,
+            vec![SctpChunk::InitAck {
+                initiate_tag: 0x5566_7788,
+                a_rwnd: 262_144,
+                num_outbound_streams: 16,
+                num_inbound_streams: 16,
+                initial_tsn: 2,
+                state_cookie: Bytes::from_static(b"1234567890123"),
+                params: vec![],
+            }],
+        );
+        let wire = init_ack.encode().expect("encode INIT-ACK");
+        assert_eq!(u16::from_be_bytes([wire[14], wire[15]]), 37);
+        assert_eq!(wire.len(), 12 + 40);
+        assert_eq!(
+            SctpPacket::decode(&wire).expect("decode INIT-ACK"),
+            init_ack
+        );
+
+        // 4. INIT-ACK with 13-byte State Cookie + 2-byte extra TLV:
+        //    Chunk Length = 4 + 16 + (4 + 13) + 3 (pad) + (4 + 2) = 46; wire packet = 12 + 48 = 60.
+        let init_ack_two = SctpPacket::new(
+            S1AP_PORT,
+            40000,
+            0x1122_3344,
+            vec![SctpChunk::InitAck {
+                initiate_tag: 0x5566_7788,
+                a_rwnd: 262_144,
+                num_outbound_streams: 16,
+                num_inbound_streams: 16,
+                initial_tsn: 2,
+                state_cookie: Bytes::from_static(b"1234567890123"),
+                params: vec![TlvParam {
+                    param_type: PARAM_SUPPORTED_ADDR_TYPES,
+                    value: Bytes::from_static(&[0x00, 0x05]),
+                }],
+            }],
+        );
+        let wire = init_ack_two.encode().expect("encode INIT-ACK two TLVs");
+        assert_eq!(u16::from_be_bytes([wire[14], wire[15]]), 46);
+        assert_eq!(wire.len(), 12 + 48);
+        assert_eq!(
+            SctpPacket::decode(&wire).expect("decode INIT-ACK two TLVs"),
+            init_ack_two
+        );
+
+        // 5. HEARTBEAT & HEARTBEAT-ACK with 13-byte info:
+        //    Chunk Length = 4 + 4 + 13 = 21 (NOT 24); wire packet = 12 + 24 = 36.
+        for chunk in [
+            SctpChunk::Heartbeat {
+                info: Bytes::from_static(b"hb-13-bytes!!"),
+            },
+            SctpChunk::HeartbeatAck {
+                info: Bytes::from_static(b"hb-13-bytes!!"),
+            },
+        ] {
+            let pkt = SctpPacket::new(40000, S1AP_PORT, 0xCAFE_BABE, vec![chunk]);
+            let wire = pkt.encode().expect("encode HEARTBEAT");
+            assert_eq!(u16::from_be_bytes([wire[14], wire[15]]), 21);
+            assert_eq!(wire.len(), 12 + 24);
+            assert_eq!(&wire[wire.len() - 3..], &[0x00, 0x00, 0x00]);
+            assert_eq!(SctpPacket::decode(&wire).expect("decode HEARTBEAT"), pkt);
+        }
+
+        // 6. ABORT & ERROR with single 3-byte cause:
+        //    Chunk Length = 4 + 4 + 3 = 11 (NOT 12); wire packet = 12 + 12 = 24.
+        for chunk in [
+            SctpChunk::Abort {
+                t_bit: false,
+                causes: vec![ErrorCause {
+                    code: CAUSE_USER_INITIATED_ABORT,
+                    info: Bytes::from_static(b"bye"),
+                }],
+            },
+            SctpChunk::Error {
+                causes: vec![ErrorCause {
+                    code: CAUSE_PROTOCOL_VIOLATION,
+                    info: Bytes::from_static(b"err"),
+                }],
+            },
+        ] {
+            let pkt = SctpPacket::new(40000, S1AP_PORT, 0xCAFE_BABE, vec![chunk]);
+            let wire = pkt.encode().expect("encode ABORT/ERROR");
+            assert_eq!(u16::from_be_bytes([wire[14], wire[15]]), 11);
+            assert_eq!(wire.len(), 12 + 12);
+            assert_eq!(wire[wire.len() - 1], 0x00);
+            assert_eq!(SctpPacket::decode(&wire).expect("decode ABORT/ERROR"), pkt);
+        }
+
+        // 7. ABORT with two unaligned causes (3-byte + 1-byte):
+        //    Chunk Length = 4 + (4 + 3) + 1 (pad) + (4 + 1) = 17; wire packet = 12 + 20 = 32.
+        let abort_two = SctpPacket::new(
+            40000,
+            S1AP_PORT,
+            0xCAFE_BABE,
+            vec![SctpChunk::Abort {
+                t_bit: true,
+                causes: vec![
+                    ErrorCause {
+                        code: CAUSE_USER_INITIATED_ABORT,
+                        info: Bytes::from_static(b"bye"),
+                    },
+                    ErrorCause {
+                        code: CAUSE_PROTOCOL_VIOLATION,
+                        info: Bytes::from_static(b"!"),
+                    },
+                ],
+            }],
+        );
+        let wire = abort_two.encode().expect("encode ABORT two causes");
+        assert_eq!(u16::from_be_bytes([wire[14], wire[15]]), 17);
+        assert_eq!(wire.len(), 12 + 20);
+        assert_eq!(
+            SctpPacket::decode(&wire).expect("decode ABORT two causes"),
+            abort_two
+        );
     }
 
     #[test]

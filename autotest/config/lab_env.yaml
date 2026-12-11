@@ -1,0 +1,68 @@
+# Layer 2 Real-eNodeB Automated Test Lab Environment Configuration
+mme:
+  base_url: "http://127.0.0.1:8080"
+  ws_url: "ws://127.0.0.1:8080/api/v1/ws/events"
+  api_token: null
+  timeout_sec: 15.0
+
+plmn:
+  mcc: "001"
+  mnc: "01"
+  tac: 1
+  apn: "internet"
+
+enb:
+  primary_enb_id: "0x00102"
+  secondary_enb_id: "0x00103"
+  expected_min_enbs: 1
+
+ue:
+  # Supported drivers: "mock" (CI dry-run / mme-sim-enb), "adb" (Android UE), "at" (4G/5G modem serial)
+  driver: "mock"
+  imsi: "001010000000001"
+  key_k: "465b5ce8b199b49faa5f0a2ee238a6bc"
+  opc: "cd63cb71954a9f4e48a5994e37a02baf"
+  amf: "8000"
+  default_qci: 9
+  ue_ambr_dl: 2000000000
+  ue_ambr_ul: 500000000
+  allow_endc: true
+
+  adb:
+    serial: null
+    adb_bin: "adb"
+    interface_hint: "rmnet_data0"
+    command_timeout_sec: 15.0
+
+  at:
+    port: "COM3"
+    baudrate: 115200
+    timeout_sec: 5.0
+
+  mock:
+    sim_enb_bin: null
+    mme_s1ap_addr: "127.0.0.1:36412"
+    simulated_ip: "10.45.0.2"
+    attach_delay_sec: 0.05
+
+traffic:
+  smoke_dl_mbps: 10.0
+  smoke_duration_sec: 5.0
+  endc_dl_mbps: 800.0
+  endc_min_dl_mbps: 720.0
+  endc_duration_sec: 15.0
+  throughput_cbr_mbps: 200.0
+  throughput_duration_sec: 10.0
+  payload_size: 1360
+  max_loss_ratio: 0.01
+  max_rtt_ms: 50.0
+
+soak:
+  cycles: 5
+  traffic_duration_sec: 3.0
+  pause_between_cycles_sec: 1.0
+
+artifacts:
+  reports_dir: "autotest/reports"
+  gtpu_pcap_mode: "control_only"
+  run_tshark_check: true

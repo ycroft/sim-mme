@@ -10,6 +10,7 @@
 
 pub mod error;
 pub mod sctp;
+pub mod tun;
 pub mod udp;
 
 pub use error::TransportError;
@@ -26,6 +27,9 @@ pub use sctp::userspace::{
 pub use sctp::{
     SctpAssociation, SctpListener, SctpMessage, S1AP_PORT, S1AP_PPID, SCTP_IP_PROTOCOL,
     SCTP_UDP_ENCAP_PORT,
+};
+pub use tun::{
+    MemoryTunDevice, PlatformTunBackend, TunConfig, TunDevice, DEFAULT_TUN_MTU, MIN_TUN_MTU,
 };
 pub use udp::{bind_gtpu_udp_socket, DEFAULT_GTPU_SOCKET_BUF_SIZE, GTPU_PORT};
 

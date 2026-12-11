@@ -38,11 +38,13 @@ mme-sim-enb = { path = "crates/mme-sim-enb" }
 aes = "0.8"
 arc-swap = "1"
 async-trait = "0.1"
+axum = { version = "0.7", features = ["ws"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 cmac = "0.7"
 crc32c = "0.6"
 dashmap = "6"
+futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
 rand = "0.8"

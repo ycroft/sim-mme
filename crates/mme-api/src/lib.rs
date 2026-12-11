@@ -1,9 +1,22 @@
-//! `mme-api` — Control-plane HTTP REST API, WebSocket signaling stream, Prometheus metrics, and Web UI.
-//!
-//! Planned responsibilities (see `docs/requirements/05-control-api-and-observability.md`):
-//! - REST endpoints for eNB/UE inspection, local HSS CRUD, fault-rule management, GTP-U traffic control, and PCAPNG download.
-//! - Real-time WebSocket signaling/event stream with bounded backpressure.
-//! - Prometheus `/metrics` endpoint and embedded Web console assets.
+//! `mme-api` — Control-plane HTTP REST API (`/api/v1/*`), real-time WebSocket signaling &
+//! traffic telemetry stream (`/api/v1/ws/events`), Prometheus `/metrics`, and embedded
+//! zero-framework lightweight Web Console.
+
+pub mod error;
+pub mod metrics;
+pub mod routes;
+pub mod server;
+pub mod ws;
+
+pub use error::{ApiError, ApiResponse, ApiResult};
+pub use metrics::{render_prometheus_metrics, PROMETHEUS_CONTENT_TYPE};
+pub use routes::{
+    build_router, AppState, DetachUeRequest, HealthResponse, PatchFaultRequest,
+    ReleaseContextRequest, StartPcapSessionRequest, StartTrafficFlowRequest,
+    StartTrafficFlowResponse, SubscriberUpsertRequest, UpdateSecurityRequest,
+};
+pub use server::{serve_api, spawn_api_server};
+pub use ws::WsEventsQuery;
 
 /// Crate name identifier.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
@@ -11,9 +24,9 @@ pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 /// Crate version from Cargo metadata.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Returns a human-readable health marker for M0 workspace scaffolding checks.
+/// Returns a human-readable health marker for diagnostics.
 pub fn health_status() -> &'static str {
-    "mme-api: scaffold ready (M0)"
+    "mme-api: HTTP REST, WebSocket event stream, Prometheus metrics, and Web UI ready (M4)"
 }
 
 #[cfg(test)]
