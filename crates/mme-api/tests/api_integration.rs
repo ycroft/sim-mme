@@ -654,6 +654,33 @@ async fn rest_api_pcap_metrics_webui_traffic_and_ws_events_end_to_end() {
     let html_text = ui_html.text();
     assert!(html_text.contains("MME Simulator"));
     assert!(html_text.contains("ue-bearer-qci"));
+    assert!(html_text.contains("/assets/i18n.js"));
+    assert!(html_text.contains("mme_ui_theme"));
+    let i18n_pos = html_text
+        .find("/assets/i18n.js")
+        .expect("index.html must reference /assets/i18n.js");
+    let app_pos = html_text
+        .find("/assets/app.js")
+        .expect("index.html must reference /assets/app.js");
+    assert!(
+        i18n_pos < app_pos,
+        "/assets/i18n.js must be loaded before /assets/app.js"
+    );
+
+    let ui_i18n = http_request(api_addr, "GET", "/assets/i18n.js", None).await;
+    assert_eq!(ui_i18n.status, 200);
+    assert!(
+        ui_i18n
+            .headers
+            .get("content-type")
+            .is_some_and(|v| v.contains("application/javascript")),
+        "unexpected content-type for /assets/i18n.js: {:?}",
+        ui_i18n.headers
+    );
+    let i18n_text = ui_i18n.text();
+    assert!(i18n_text.contains("zh-CN"));
+    assert!(i18n_text.contains("en-US"));
+    assert!(i18n_text.contains("MmeI18n"));
 
     let ui_js = http_request(api_addr, "GET", "/assets/app.js", None).await;
     assert_eq!(ui_js.status, 200);
@@ -665,7 +692,10 @@ async fn rest_api_pcap_metrics_webui_traffic_and_ws_events_end_to_end() {
 
     let ui_css = http_request(api_addr, "GET", "/assets/style.css", None).await;
     assert_eq!(ui_css.status, 200);
-    assert!(ui_css.text().contains(":root"));
+    let css_text = ui_css.text();
+    assert!(css_text.contains(":root"));
+    assert!(css_text.contains("[data-theme=\"dark\"]"));
+    assert!(css_text.contains("[data-theme=\"light\"]"));
 
     // 8. Live WebSocket /api/v1/ws/events receiving real broadcast SignalingEvent from S1Setup
     let mut ws = MiniWsClient::connect(api_addr, "/api/v1/ws/events?topics=all").await;
@@ -795,6 +825,8 @@ async fn web_ui_disabled_error_envelopes_and_subscriber_record_wire_roundtrip() 
     // Web UI disabled -> 404
     let root = http_request(api_addr, "GET", "/", None).await;
     assert_eq!(root.status, 404);
+    let i18n_js = http_request(api_addr, "GET", "/assets/i18n.js", None).await;
+    assert_eq!(i18n_js.status, 404);
     let js = http_request(api_addr, "GET", "/assets/app.js", None).await;
     assert_eq!(js.status, 404);
 

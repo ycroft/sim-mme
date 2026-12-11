@@ -31,6 +31,7 @@ use crate::metrics::metrics_handler;
 use crate::ws::ws_events_handler;
 
 const WEB_INDEX_HTML: &str = include_str!("../../../web/index.html");
+const WEB_I18N_JS: &str = include_str!("../../../web/i18n.js");
 const WEB_APP_JS: &str = include_str!("../../../web/app.js");
 const WEB_STYLE_CSS: &str = include_str!("../../../web/style.css");
 
@@ -131,6 +132,7 @@ pub fn build_router(engine: Arc<MmeEngine>, enable_web_ui: bool) -> Router {
     if enable_web_ui {
         router = router
             .route("/", get(serve_web_index))
+            .route("/assets/i18n.js", get(serve_web_i18n_js))
             .route("/assets/app.js", get(serve_web_js))
             .route("/assets/style.css", get(serve_web_css));
     }
@@ -1192,6 +1194,14 @@ async fn serve_web_index() -> impl IntoResponse {
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
         WEB_INDEX_HTML,
+    )
+}
+
+async fn serve_web_i18n_js() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        WEB_I18N_JS,
     )
 }
 

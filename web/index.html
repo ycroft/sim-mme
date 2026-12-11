@@ -1,60 +1,86 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MME Simulator Console — LTE &amp; 5G-NSA EN-DC</title>
+  <meta name="application-name" content="MME Simulator" />
+  <title data-i18n="app.title">模拟 MME 控制台 — LTE &amp; 5G-NSA EN-DC</title>
+  <script>
+    (function () {
+      try {
+        var savedTheme = localStorage.getItem("mme_ui_theme");
+        var theme = savedTheme === "light" || savedTheme === "dark"
+          ? savedTheme
+          : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+        document.documentElement.dataset.theme = theme;
+        var savedLang = localStorage.getItem("mme_ui_lang");
+        if (savedLang === "en-US" || savedLang === "zh-CN") {
+          document.documentElement.lang = savedLang;
+        }
+      } catch (e) {
+        document.documentElement.dataset.theme = "dark";
+      }
+    })();
+  </script>
   <link rel="stylesheet" href="/assets/style.css" />
 </head>
 <body>
   <div class="app-shell">
     <header class="topbar">
       <div class="brand">
-        <span class="brand-dot" id="ws-dot" title="WebSocket Status"></span>
+        <span class="brand-dot" id="ws-dot" title="WebSocket 连接状态"></span>
         <div>
-          <h1>MME Simulator</h1>
-          <div class="brand-sub" id="sys-meta">Connecting to control plane...</div>
+          <h1 data-i18n="brand.title">模拟 MME 控制台</h1>
+          <div class="brand-sub" id="sys-meta">正在连接控制面...</div>
         </div>
       </div>
 
       <div class="kpi-strip">
         <div class="kpi">
-          <span class="kpi-label">eNBs</span>
+          <span class="kpi-label" data-i18n="kpi.enbs">在线基站</span>
           <span class="kpi-val" id="kpi-enbs">0</span>
         </div>
         <div class="kpi">
-          <span class="kpi-label">Active UEs</span>
+          <span class="kpi-label" data-i18n="kpi.active_ues">在线终端</span>
           <span class="kpi-val" id="kpi-ues">0</span>
         </div>
         <div class="kpi">
-          <span class="kpi-label">5G EN-DC</span>
+          <span class="kpi-label" data-i18n="kpi.endc">5G EN-DC</span>
           <span class="kpi-val accent-purple" id="kpi-endc">0</span>
         </div>
         <div class="kpi">
-          <span class="kpi-label">Fault Rules</span>
+          <span class="kpi-label" data-i18n="kpi.fault_rules">故障规则</span>
           <span class="kpi-val accent-amber" id="kpi-faults">0</span>
         </div>
         <div class="kpi">
-          <span class="kpi-label">Flows</span>
+          <span class="kpi-label" data-i18n="kpi.flows">灌包流</span>
           <span class="kpi-val accent-cyan" id="kpi-flows">0</span>
         </div>
         <div class="kpi">
-          <span class="kpi-label">Uptime</span>
-          <span class="kpi-val" id="kpi-uptime">0s</span>
+          <span class="kpi-label" data-i18n="kpi.uptime">运行时长</span>
+          <span class="kpi-val" id="kpi-uptime">0秒</span>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <a class="btn btn-ghost btn-sm" href="/metrics" target="_blank" rel="noopener">/metrics</a>
-        <button class="btn btn-ghost btn-sm" id="btn-refresh" type="button">Refresh</button>
+        <div class="seg-control" role="group" aria-label="切换界面语言" data-i18n-aria-label="lang.switch_aria">
+          <button class="seg-btn active" type="button" data-lang-btn="zh-CN" aria-pressed="true" data-i18n="lang.zh">中文</button>
+          <button class="seg-btn" type="button" data-lang-btn="en-US" aria-pressed="false" data-i18n="lang.en">EN</button>
+        </div>
+        <button class="btn btn-ghost btn-sm theme-toggle" id="btn-theme-toggle" type="button" aria-label="切换深色/浅色主题" data-i18n-aria-label="theme.switch_aria" title="切换至浅色模式">
+          <span class="theme-icon" id="theme-icon" aria-hidden="true"></span>
+          <span id="theme-label">深色</span>
+        </button>
+        <a class="btn btn-ghost btn-sm" href="/metrics" target="_blank" rel="noopener" data-i18n="actions.metrics" data-i18n-title="actions.metrics_title">/metrics</a>
+        <button class="btn btn-ghost btn-sm" id="btn-refresh" type="button" data-i18n="actions.refresh" data-i18n-title="actions.refresh_title">刷新</button>
       </div>
     </header>
 
     <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="overview" role="tab" aria-selected="true">Overview &amp; UEs</button>
-      <button class="tab" data-tab="signaling" role="tab" aria-selected="false">Live Signaling &amp; PCAPNG</button>
-      <button class="tab" data-tab="traffic" role="tab" aria-selected="false">S1-U Traffic Engine</button>
-      <button class="tab" data-tab="faults" role="tab" aria-selected="false">Fault Injection</button>
+      <button class="tab active" data-tab="overview" role="tab" aria-selected="true" data-i18n="tabs.overview">网元与用户概览</button>
+      <button class="tab" data-tab="signaling" role="tab" aria-selected="false" data-i18n="tabs.signaling">实时信令与 PCAPNG</button>
+      <button class="tab" data-tab="traffic" role="tab" aria-selected="false" data-i18n="tabs.traffic">S1-U 灌包与吞吐监控</button>
+      <button class="tab" data-tab="faults" role="tab" aria-selected="false" data-i18n="tabs.faults">故障注入引擎</button>
     </nav>
 
     <div id="toast-container" class="toast-container"></div>
@@ -65,24 +91,24 @@
         <div class="grid-2">
           <div class="card">
             <div class="card-header">
-              <h2>Connected Base Stations (eNBs)</h2>
+              <h2 data-i18n="enbs.title">基站列表 (eNB)</h2>
               <span class="badge badge-neutral" id="enb-count-badge">0</span>
             </div>
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>eNB ID</th>
-                    <th>Name</th>
-                    <th>SCTP Peer</th>
-                    <th>State</th>
-                    <th>TACs</th>
-                    <th>UEs</th>
-                    <th>Actions</th>
+                    <th data-i18n="enbs.col.enb_id">eNB ID</th>
+                    <th data-i18n="enbs.col.name">基站名称</th>
+                    <th data-i18n="enbs.col.peer">SCTP 对端地址</th>
+                    <th data-i18n="enbs.col.state">状态</th>
+                    <th data-i18n="enbs.col.tacs">支持 TAC</th>
+                    <th data-i18n="enbs.col.ues">终端数</th>
+                    <th data-i18n="enbs.col.actions">操作</th>
                   </tr>
                 </thead>
                 <tbody id="enbs-tbody">
-                  <tr><td colspan="7" class="empty">No eNBs connected</td></tr>
+                  <tr><td colspan="7" class="empty" data-i18n="enbs.empty">暂无已连接基站</td></tr>
                 </tbody>
               </table>
             </div>
@@ -90,22 +116,22 @@
 
           <div class="card">
             <div class="card-header">
-              <h2>NAS Security Priority Order</h2>
+              <h2 data-i18n="security.title">安全算法优先级 (NAS)</h2>
               <span class="badge badge-info" id="sec-current-badge">EEA2 / EIA2</span>
             </div>
             <div class="card-body">
               <div class="form-row">
-                <label>Ciphering Order (comma-separated: EEA2,EEA1,EEA3,EEA0)</label>
+                <label for="input-eea-order" data-i18n="security.ciphering_label">加密算法顺序（逗号分隔：EEA2,EEA1,EEA3,EEA0）</label>
                 <input type="text" id="input-eea-order" value="EEA2,EEA1,EEA3,EEA0" />
               </div>
               <div class="form-row">
-                <label>Integrity Order (comma-separated: EIA2,EIA1,EIA3,EIA0)</label>
+                <label for="input-eia-order" data-i18n="security.integrity_label">完整性保护顺序（逗号分隔：EIA2,EIA1,EIA3,EIA0）</label>
                 <input type="text" id="input-eia-order" value="EIA2,EIA1,EIA3,EIA0" />
               </div>
               <div class="btn-row">
-                <button class="btn btn-primary btn-sm" id="btn-save-security" type="button">Apply Security Order</button>
-                <button class="btn btn-ghost btn-sm" id="btn-preset-eea0" type="button">Test EEA0+EIA2</button>
-                <button class="btn btn-ghost btn-sm" id="btn-preset-eea2" type="button">Restore EEA2+EIA2</button>
+                <button class="btn btn-primary btn-sm" id="btn-save-security" type="button" data-i18n="security.btn_apply">应用安全优先级</button>
+                <button class="btn btn-ghost btn-sm" id="btn-preset-eea0" type="button" data-i18n="security.btn_preset_eea0">测试 EEA0+EIA2</button>
+                <button class="btn btn-ghost btn-sm" id="btn-preset-eea2" type="button" data-i18n="security.btn_preset_eea2">恢复 EEA2+EIA2</button>
               </div>
               <div class="config-summary" id="config-summary"></div>
             </div>
@@ -114,13 +140,13 @@
 
         <div class="card">
           <div class="card-header">
-            <h2>Active UE Contexts &amp; Bearers</h2>
+            <h2 data-i18n="ues.title">在线终端上下文与承载</h2>
             <div class="header-tools">
-              <label for="ue-bearer-qci" style="font-size:11px;color:var(--text-muted)">Dedicated Bearer QCI:</label>
-              <select id="ue-bearer-qci" class="input-sm" style="width:auto">
-                <option value="1">QCI 1 (VoLTE Voice GBR)</option>
-                <option value="5">QCI 5 (IMS Signaling)</option>
-                <option value="9">QCI 9 (Default Internet)</option>
+              <label for="ue-bearer-qci" class="inline-label" data-i18n="ues.dedicated_qci_label">专有承载 QCI：</label>
+              <select id="ue-bearer-qci" class="input-sm select-auto">
+                <option value="1" data-i18n="ues.qci_1">QCI 1 (VoLTE 语音 GBR)</option>
+                <option value="5" data-i18n="ues.qci_5">QCI 5 (IMS 信令)</option>
+                <option value="9" data-i18n="ues.qci_9">QCI 9 (默认互联网)</option>
               </select>
               <span class="badge badge-neutral" id="ue-count-badge">0</span>
             </div>
@@ -129,18 +155,18 @@
             <table>
               <thead>
                 <tr>
-                  <th>IMSI</th>
-                  <th>eNB / S1AP IDs</th>
-                  <th>EMM State</th>
-                  <th>RAT Mode</th>
-                  <th>UE IP</th>
-                  <th>Security</th>
-                  <th>Bearers (EBI / UL TEID)</th>
-                  <th>Control Actions</th>
+                  <th data-i18n="ues.col.imsi">IMSI</th>
+                  <th data-i18n="ues.col.s1ap_ids">eNB / S1AP ID</th>
+                  <th data-i18n="ues.col.emm_state">EMM 状态</th>
+                  <th data-i18n="ues.col.rat_mode">接入制式</th>
+                  <th data-i18n="ues.col.ue_ip">终端 IP</th>
+                  <th data-i18n="ues.col.security">安全算法</th>
+                  <th data-i18n="ues.col.bearers">承载 (EBI / UL TEID)</th>
+                  <th data-i18n="ues.col.actions">控制面操作</th>
                 </tr>
               </thead>
               <tbody id="ues-tbody">
-                <tr><td colspan="8" class="empty">No UE contexts active</td></tr>
+                <tr><td colspan="8" class="empty" data-i18n="ues.empty">暂无在线终端上下文</td></tr>
               </tbody>
             </table>
           </div>
@@ -148,48 +174,48 @@
 
         <div class="card">
           <div class="card-header">
-            <h2>Local HSS Subscribers</h2>
+            <h2 data-i18n="subs.title">本地 HSS 用户库</h2>
             <div class="header-tools">
               <span class="badge badge-neutral" id="sub-count-badge">0</span>
-              <button class="btn btn-primary btn-sm" id="btn-toggle-add-sub" type="button">+ Add USIM</button>
+              <button class="btn btn-primary btn-sm" id="btn-toggle-add-sub" type="button" data-i18n="subs.btn_add">+ 新增 USIM</button>
             </div>
           </div>
           <div class="card-body hidden" id="add-sub-box">
             <div class="grid-4">
               <div class="form-row">
-                <label>IMSI (15 digits)</label>
-                <input type="text" id="sub-imsi" placeholder="001010000000099" />
+                <label for="sub-imsi" data-i18n="subs.form.imsi">IMSI（15 位数字）</label>
+                <input type="text" id="sub-imsi" placeholder="例如：001010000000099" data-i18n-placeholder="subs.form.imsi_placeholder" />
               </div>
               <div class="form-row">
-                <label>Auth Algo</label>
+                <label for="sub-algo" data-i18n="subs.form.algo">鉴权算法</label>
                 <select id="sub-algo">
-                  <option value="milenage">Milenage</option>
-                  <option value="xor">XOR</option>
+                  <option value="milenage" data-i18n="subs.form.algo_milenage">Milenage</option>
+                  <option value="xor" data-i18n="subs.form.algo_xor">XOR</option>
                 </select>
               </div>
               <div class="form-row">
-                <label>K (32 hex chars)</label>
+                <label for="sub-k" data-i18n="subs.form.k">根密钥 K（32 位十六进制）</label>
                 <input type="text" id="sub-k" value="465b5ce8b199b49faa5f0a2ee238a6bc" />
               </div>
               <div class="form-row">
-                <label>OPc (32 hex chars)</label>
+                <label for="sub-opc" data-i18n="subs.form.opc">OPc（32 位十六进制）</label>
                 <input type="text" id="sub-opc" value="e8ed289deba952e4283b54e88e6183ca" />
               </div>
               <div class="form-row">
-                <label>APN</label>
+                <label for="sub-apn" data-i18n="subs.form.apn">APN</label>
                 <input type="text" id="sub-apn" value="internet" />
               </div>
               <div class="form-row">
-                <label>UE-AMBR DL (bps)</label>
+                <label for="sub-ambr-dl" data-i18n="subs.form.ambr_dl">UE-AMBR 下行 (bps)</label>
                 <input type="number" id="sub-ambr-dl" value="5000000000" />
               </div>
               <div class="form-row">
-                <label>UE-AMBR UL (bps)</label>
+                <label for="sub-ambr-ul" data-i18n="subs.form.ambr_ul">UE-AMBR 上行 (bps)</label>
                 <input type="number" id="sub-ambr-ul" value="1000000000" />
               </div>
               <div class="form-row checkbox-row">
-                <label><input type="checkbox" id="sub-endc" checked /> Allow 5G EN-DC</label>
-                <button class="btn btn-primary btn-sm" id="btn-submit-sub" type="button">Save Subscriber</button>
+                <label class="checkbox-label"><input type="checkbox" id="sub-endc" checked /> <span data-i18n="subs.form.allow_endc">允许 5G EN-DC</span></label>
+                <button class="btn btn-primary btn-sm" id="btn-submit-sub" type="button" data-i18n="subs.form.btn_save">保存用户</button>
               </div>
             </div>
           </div>
@@ -197,18 +223,18 @@
             <table>
               <thead>
                 <tr>
-                  <th>IMSI</th>
-                  <th>Algo</th>
-                  <th>SQN</th>
-                  <th>APN</th>
-                  <th>QCI</th>
-                  <th>UE-AMBR (DL / UL)</th>
-                  <th>EN-DC</th>
-                  <th>Action</th>
+                  <th data-i18n="subs.col.imsi">IMSI</th>
+                  <th data-i18n="subs.col.algo">算法</th>
+                  <th data-i18n="subs.col.sqn">SQN</th>
+                  <th data-i18n="subs.col.apn">APN</th>
+                  <th data-i18n="subs.col.qci">QCI</th>
+                  <th data-i18n="subs.col.ambr">UE-AMBR (下行 / 上行)</th>
+                  <th data-i18n="subs.col.endc">EN-DC</th>
+                  <th data-i18n="subs.col.action">操作</th>
                 </tr>
               </thead>
               <tbody id="subs-tbody">
-                <tr><td colspan="8" class="empty">No subscribers loaded</td></tr>
+                <tr><td colspan="8" class="empty" data-i18n="subs.empty">尚未加载任何用户</td></tr>
               </tbody>
             </table>
           </div>
@@ -219,19 +245,19 @@
       <section class="panel" id="panel-signaling">
         <div class="card">
           <div class="card-header">
-            <h2>Native PCAPNG Capture Sessions (Wireshark-Ready: S1AP + Plain NAS + GTP-U)</h2>
-            <span class="badge badge-neutral" id="pcap-count-badge">0 active</span>
+            <h2 data-i18n="pcap.title">PCAPNG 抓包录制（Wireshark 直开：S1AP + 明文 NAS + GTP-U）</h2>
+            <span class="badge badge-neutral" id="pcap-count-badge">0 个录制中</span>
           </div>
           <div class="card-body">
             <div class="toolbar">
-              <input type="text" id="pcap-name" placeholder="Session name (e.g. endc_debug)" value="live_capture" />
+              <input type="text" id="pcap-name" placeholder="会话名称（例如：endc_debug）" data-i18n-placeholder="pcap.name_placeholder" value="live_capture" />
               <select id="pcap-gtpu-mode">
-                <option value="control_only">GTP-U: Control Only</option>
-                <option value="sampled">GTP-U: Sampled (1/100)</option>
-                <option value="all">GTP-U: All</option>
-                <option value="off">GTP-U: Off</option>
+                <option value="control_only" data-i18n="pcap.gtpu.control_only">GTP-U：仅控制信令</option>
+                <option value="sampled" data-i18n="pcap.gtpu.sampled">GTP-U：抽样录制 (1/100)</option>
+                <option value="all" data-i18n="pcap.gtpu.all">GTP-U：全量录制</option>
+                <option value="off" data-i18n="pcap.gtpu.off">GTP-U：关闭</option>
               </select>
-              <button class="btn btn-primary btn-sm" id="btn-pcap-start" type="button">Start Recording</button>
+              <button class="btn btn-primary btn-sm" id="btn-pcap-start" type="button" data-i18n="pcap.btn_start">开始录制</button>
             </div>
             <div class="pcap-list" id="pcap-sessions-list"></div>
           </div>
@@ -239,12 +265,12 @@
 
         <div class="card">
           <div class="card-header">
-            <h2>Real-Time S1AP / NAS Signaling Stream</h2>
+            <h2 data-i18n="sig.title">实时信令流 (S1AP / NAS)</h2>
             <div class="header-tools">
-              <input type="text" id="sig-filter-imsi" class="input-sm" placeholder="Filter IMSI..." />
-              <input type="text" id="sig-filter-text" class="input-sm" placeholder="Search procedure / summary..." />
-              <button class="btn btn-ghost btn-sm" id="btn-sig-pause" type="button">Pause</button>
-              <button class="btn btn-ghost btn-sm" id="btn-sig-clear" type="button">Clear</button>
+              <input type="text" id="sig-filter-imsi" class="input-sm" placeholder="按 IMSI 过滤..." data-i18n-placeholder="sig.filter_imsi_placeholder" />
+              <input type="text" id="sig-filter-text" class="input-sm" placeholder="搜索流程 / 摘要..." data-i18n-placeholder="sig.filter_text_placeholder" />
+              <button class="btn btn-ghost btn-sm" id="btn-sig-pause" type="button">暂停</button>
+              <button class="btn btn-ghost btn-sm" id="btn-sig-clear" type="button" data-i18n="sig.btn_clear">清空</button>
             </div>
           </div>
           <div class="sig-layout">
@@ -252,24 +278,24 @@
               <table>
                 <thead>
                   <tr>
-                    <th>Seq</th>
-                    <th>Time</th>
-                    <th>Dir</th>
-                    <th>Layer</th>
-                    <th>eNB</th>
-                    <th>IMSI</th>
-                    <th>Procedure / NAS</th>
-                    <th>Summary</th>
+                    <th data-i18n="sig.col.seq">序号</th>
+                    <th data-i18n="sig.col.time">时间</th>
+                    <th data-i18n="sig.col.dir">方向</th>
+                    <th data-i18n="sig.col.layer">协议层</th>
+                    <th data-i18n="sig.col.enb">eNB</th>
+                    <th data-i18n="sig.col.imsi">IMSI</th>
+                    <th data-i18n="sig.col.proc">S1AP 流程 / NAS 消息</th>
+                    <th data-i18n="sig.col.summary">摘要</th>
                   </tr>
                 </thead>
                 <tbody id="sig-tbody">
-                  <tr><td colspan="8" class="empty">Waiting for live signaling events over WebSocket...</td></tr>
+                  <tr><td colspan="8" class="empty" data-i18n="sig.empty_waiting">正在等待 WebSocket 实时信令事件...</td></tr>
                 </tbody>
               </table>
             </div>
             <div class="sig-inspector" id="sig-inspector">
-              <div class="inspector-title">Event Inspector</div>
-              <pre id="sig-detail-json">Click any signaling event row to inspect fields and raw hex PDU.</pre>
+              <div class="inspector-title" data-i18n="sig.inspector_title">事件详情检视</div>
+              <pre id="sig-detail-json">点击任意信令事件行以查看解析字段与原始十六进制 PDU。</pre>
             </div>
           </div>
         </div>
@@ -280,50 +306,50 @@
         <div class="grid-2">
           <div class="card">
             <div class="card-header">
-              <h2>Start S1-U Downlink Traffic Flow</h2>
+              <h2 data-i18n="traffic.start_title">启动 S1-U 下行灌包流</h2>
             </div>
             <div class="card-body">
               <div class="grid-2">
                 <div class="form-row">
-                  <label>Target UE (IMSI)</label>
+                  <label for="tf-imsi" data-i18n="traffic.form.target_ue">目标终端 (IMSI)</label>
                   <select id="tf-imsi">
-                    <option value="">-- Manual UL TEID --</option>
+                    <option value="" data-i18n="traffic.form.manual_teid_opt">-- 手动指定 UL TEID --</option>
                   </select>
                 </div>
                 <div class="form-row">
-                  <label>Manual UL TEID (optional if IMSI chosen)</label>
-                  <input type="number" id="tf-teid" placeholder="e.g. 1" />
+                  <label for="tf-teid" data-i18n="traffic.form.manual_teid">手动 UL TEID（选择 IMSI 时可留空）</label>
+                  <input type="number" id="tf-teid" placeholder="例如：1" data-i18n-placeholder="traffic.form.manual_teid_placeholder" />
                 </div>
                 <div class="form-row">
-                  <label>Protocol</label>
+                  <label for="tf-proto" data-i18n="traffic.form.protocol">协议类型</label>
                   <select id="tf-proto">
-                    <option value="Udp">UDP (MMET Probe)</option>
-                    <option value="IcmpEcho">ICMP Echo</option>
+                    <option value="Udp" data-i18n="traffic.form.proto_udp">UDP (MMET 探针)</option>
+                    <option value="IcmpEcho" data-i18n="traffic.form.proto_icmp">ICMP Echo</option>
                   </select>
                 </div>
                 <div class="form-row">
-                  <label>Rate Mode</label>
+                  <label for="tf-mode" data-i18n="traffic.form.rate_mode">速率模式</label>
                   <select id="tf-mode">
-                    <option value="Cbr">CBR (Constant Bit Rate)</option>
-                    <option value="Burst">Burst (On/Off)</option>
-                    <option value="MaxRate">MaxRate (Line Rate)</option>
+                    <option value="Cbr" data-i18n="traffic.form.mode_cbr">CBR（恒定比特率）</option>
+                    <option value="Burst" data-i18n="traffic.form.mode_burst">Burst（突发开/关）</option>
+                    <option value="MaxRate" data-i18n="traffic.form.mode_maxrate">MaxRate（线速灌包）</option>
                   </select>
                 </div>
                 <div class="form-row">
-                  <label>Target Rate (Mbps)</label>
+                  <label for="tf-mbps" data-i18n="traffic.form.target_rate">目标速率 (Mbps)</label>
                   <input type="number" id="tf-mbps" value="10" min="0.1" step="0.5" />
                 </div>
                 <div class="form-row">
-                  <label>Payload Size (bytes, &ge;24)</label>
+                  <label for="tf-size" data-i18n="traffic.form.payload_size">载荷大小（字节，≥24）</label>
                   <input type="number" id="tf-size" value="1200" min="24" max="65000" />
                 </div>
                 <div class="form-row">
-                  <label>Duration (ms, blank = continuous)</label>
-                  <input type="number" id="tf-duration" placeholder="continuous" />
+                  <label for="tf-duration" data-i18n="traffic.form.duration">持续时长（ms，留空表示持续发送）</label>
+                  <input type="number" id="tf-duration" placeholder="持续发送" data-i18n-placeholder="traffic.form.duration_placeholder" />
                 </div>
                 <div class="form-row checkbox-row">
-                  <label><input type="checkbox" id="tf-echo" /> Echo Loopback</label>
-                  <button class="btn btn-primary btn-sm" id="btn-tf-start" type="button">Start Traffic Flow</button>
+                  <label class="checkbox-label"><input type="checkbox" id="tf-echo" /> <span data-i18n="traffic.form.echo">开启回环测速 (Echo Loopback)</span></label>
+                  <button class="btn btn-primary btn-sm" id="btn-tf-start" type="button" data-i18n="traffic.form.btn_start">启动灌包流</button>
                 </div>
               </div>
             </div>
@@ -331,10 +357,10 @@
 
           <div class="card">
             <div class="card-header">
-              <h2>Live Aggregate Throughput (DL / UL Mbps)</h2>
+              <h2 data-i18n="chart.title">实时总吞吐监控 (下行 / 上行 Mbps)</h2>
               <div class="chart-legend">
-                <span class="legend-dl">DL Mbps</span>
-                <span class="legend-ul">UL Mbps</span>
+                <span class="legend-dl" data-i18n="chart.dl_mbps">下行吞吐 Mbps</span>
+                <span class="legend-ul" data-i18n="chart.ul_mbps">上行吞吐 Mbps</span>
               </div>
             </div>
             <div class="card-body">
@@ -345,28 +371,28 @@
 
         <div class="card">
           <div class="card-header">
-            <h2>Active &amp; Recent Traffic Flows</h2>
+            <h2 data-i18n="flows.title">活跃与历史灌包流</h2>
             <span class="badge badge-neutral" id="flow-count-badge">0</span>
           </div>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Flow ID</th>
-                  <th>DL Rate</th>
-                  <th>UL Rate</th>
-                  <th>TX Pkts</th>
-                  <th>RX Pkts</th>
-                  <th>Loss %</th>
-                  <th>OOO / Dup</th>
-                  <th>Avg RTT</th>
-                  <th>EN-DC Switches</th>
-                  <th>Live Rate (Mbps)</th>
-                  <th>Action</th>
+                  <th data-i18n="flows.col.flow_id">流 ID</th>
+                  <th data-i18n="flows.col.dl_rate">下行吞吐</th>
+                  <th data-i18n="flows.col.ul_rate">上行吞吐</th>
+                  <th data-i18n="flows.col.tx_pkts">发送包数</th>
+                  <th data-i18n="flows.col.rx_pkts">接收包数</th>
+                  <th data-i18n="flows.col.loss">丢包率</th>
+                  <th data-i18n="flows.col.ooo_dup">乱序 / 重复</th>
+                  <th data-i18n="flows.col.avg_rtt">平均 RTT</th>
+                  <th data-i18n="flows.col.switches">隧道热切</th>
+                  <th data-i18n="flows.col.live_rate">实时调速 (Mbps)</th>
+                  <th data-i18n="flows.col.action">操作</th>
                 </tr>
               </thead>
               <tbody id="flows-tbody">
-                <tr><td colspan="11" class="empty">No active traffic flows</td></tr>
+                <tr><td colspan="11" class="empty" data-i18n="flows.empty">暂无活跃灌包流</td></tr>
               </tbody>
             </table>
           </div>
@@ -377,27 +403,27 @@
       <section class="panel" id="panel-faults">
         <div class="card">
           <div class="card-header">
-            <h2>Quick Fault Presets (4-Layer Interceptor)</h2>
+            <h2 data-i18n="faults.presets_title">快捷故障预设（四层拦截引擎）</h2>
             <div class="header-tools">
-              <button class="btn btn-ghost btn-sm" id="btn-toggle-custom-fault" type="button">+ Custom JSON Rule</button>
-              <button class="btn btn-danger btn-sm" id="btn-fault-clear" type="button">Clear All Rules</button>
+              <button class="btn btn-ghost btn-sm" id="btn-toggle-custom-fault" type="button" data-i18n="faults.btn_custom">+ 自定义 JSON 规则</button>
+              <button class="btn btn-danger btn-sm" id="btn-fault-clear" type="button" data-i18n="faults.btn_clear_all">清空全部规则</button>
             </div>
           </div>
           <div class="card-body">
             <div class="preset-grid">
-              <button class="btn btn-preset" data-preset="auth_bad_mac" type="button">Auth Bad MAC (AUTN)</button>
-              <button class="btn btn-preset" data-preset="nas_bad_mac" type="button">NAS Bad MAC (MAC-I)</button>
-              <button class="btn btn-preset" data-preset="s1setup_delay" type="button">Delay S1Setup 2000ms</button>
-              <button class="btn btn-preset" data-preset="reject_endc" type="button">Reject EN-DC (E-RAB Mod)</button>
-              <button class="btn btn-preset" data-preset="drop_icsr_once" type="button">Drop InitCtxSetup (1st Hit)</button>
-              <button class="btn btn-preset" data-preset="sctp_abort" type="button">Force SCTP ABORT</button>
+              <button class="btn btn-preset" data-preset="auth_bad_mac" type="button" data-i18n="faults.preset.auth_bad_mac" data-i18n-title="faults.preset.auth_bad_mac_tip">鉴权 Bad MAC (AUTN)</button>
+              <button class="btn btn-preset" data-preset="nas_bad_mac" type="button" data-i18n="faults.preset.nas_bad_mac" data-i18n-title="faults.preset.nas_bad_mac_tip">NAS Bad MAC (MAC-I)</button>
+              <button class="btn btn-preset" data-preset="s1setup_delay" type="button" data-i18n="faults.preset.s1setup_delay" data-i18n-title="faults.preset.s1setup_delay_tip">延迟响应 S1Setup (2000ms)</button>
+              <button class="btn btn-preset" data-preset="reject_endc" type="button" data-i18n="faults.preset.reject_endc" data-i18n-title="faults.preset.reject_endc_tip">篡改 Cause 拒绝 EN-DC (E-RAB Mod)</button>
+              <button class="btn btn-preset" data-preset="drop_icsr_once" type="button" data-i18n="faults.preset.drop_icsr_once" data-i18n-title="faults.preset.drop_icsr_once_tip">丢弃报文 InitCtxSetup（首次命中）</button>
+              <button class="btn btn-preset" data-preset="sctp_abort" type="button" data-i18n="faults.preset.sctp_abort" data-i18n-title="faults.preset.sctp_abort_tip">强制中断 SCTP ABORT</button>
             </div>
 
             <div class="custom-fault-box hidden" id="custom-fault-box">
-              <label>Custom FaultRule JSON</label>
+              <label for="custom-fault-json" data-i18n="faults.custom_label">自定义 FaultRule JSON</label>
               <textarea id="custom-fault-json" rows="10"></textarea>
               <div class="btn-row">
-                <button class="btn btn-primary btn-sm" id="btn-submit-custom-fault" type="button">Upsert Fault Rule</button>
+                <button class="btn btn-primary btn-sm" id="btn-submit-custom-fault" type="button" data-i18n="faults.btn_upsert">下发故障规则</button>
               </div>
             </div>
           </div>
@@ -405,25 +431,25 @@
 
         <div class="card">
           <div class="card-header">
-            <h2>Registered Fault Injection Rules</h2>
+            <h2 data-i18n="faults.table_title">已注册故障注入规则</h2>
             <span class="badge badge-neutral" id="fault-count-badge">0</span>
           </div>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Rule ID</th>
-                  <th>Status</th>
-                  <th>Priority</th>
-                  <th>Hook Point</th>
-                  <th>Matcher</th>
-                  <th>Actions</th>
-                  <th>Matches / Applied</th>
-                  <th>Controls</th>
+                  <th data-i18n="faults.col.id">规则 ID</th>
+                  <th data-i18n="faults.col.status">状态</th>
+                  <th data-i18n="faults.col.priority">优先级</th>
+                  <th data-i18n="faults.col.hook">拦截点</th>
+                  <th data-i18n="faults.col.matcher">匹配条件</th>
+                  <th data-i18n="faults.col.actions">注入动作</th>
+                  <th data-i18n="faults.col.hits">匹配 / 生效次数</th>
+                  <th data-i18n="faults.col.controls">控制</th>
                 </tr>
               </thead>
               <tbody id="faults-tbody">
-                <tr><td colspan="8" class="empty">No fault injection rules configured (zero-overhead fast path active)</td></tr>
+                <tr><td colspan="8" class="empty" data-i18n="faults.empty">尚未配置故障注入规则（零开销快速路径运行中）</td></tr>
               </tbody>
             </table>
           </div>
@@ -432,6 +458,7 @@
     </main>
   </div>
 
+  <script src="/assets/i18n.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>

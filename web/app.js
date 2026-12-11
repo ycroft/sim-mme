@@ -1,6 +1,16 @@
 (() => {
   "use strict";
 
+  const i18n = window.MmeI18n;
+  const t = (key, params) => (i18n ? i18n.t(key, params) : key);
+  const THEME_STORAGE_KEY = "mme_ui_theme";
+
+  const ICON_SUN =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle>' +
+    '<path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>';
+  const ICON_MOON =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>';
+
   const state = {
     health: null,
     config: null,
@@ -15,6 +25,7 @@
     selectedSeq: null,
     paused: false,
     ws: null,
+    wsStatus: "connecting", // "connecting" | "connected" | "disconnected"
     chartHistory: [], // { dlMbps, ulMbps }
     flowRateDrafts: {}, // flow_id -> string draft Mbps
   };
@@ -51,7 +62,7 @@
     const resp = await fetch(path, opts);
     const json = await resp.json().catch(() => null);
     if (!resp.ok || (json && json.code !== 0)) {
-      const msg = (json && json.message) || `HTTP ${resp.status}`;
+      const msg = (json && json.message) || t("error.http_status", { status: resp.status });
       throw new Error(msg);
     }
     return json ? json.data : null;
@@ -70,9 +81,9 @@
     const h = Math.floor(s / 3600);
     const m = Math.floor((s % 3600) / 60);
     const rem = s % 60;
-    if (h > 0) return `${h}h ${m}m`;
-    if (m > 0) return `${m}m ${rem}s`;
-    return `${rem}s`;
+    if (h > 0) return t("time.hm", { h, m });
+    if (m > 0) return t("time.ms", { m, s: rem });
+    return t("time.s", { s: rem });
   }
 
   function formatTimeNs(ns) {
@@ -81,12 +92,112 @@
     return d.toISOString().slice(11, 23);
   }
 
+  function translateMapped(prefix, raw) {
+    if (!raw) return "-";
+    const key = `${prefix}.${raw}`;
+    if (i18n && i18n.hasKey(key)) {
+      return t(key);
+    }
+    return String(raw);
+  }
+
+  function translateUeAction(action) {
+    const normalized = String(action || "").replace(/-/g, "_");
+    return translateMapped("ues.action_name", normalized);
+  }
+
+  // ---- Theme Switcher ----
+  function getTheme() {
+    return document.documentElement.dataset.theme === "light" ? "light" : "dark";
+  }
+
+  function updateThemeToggleUi() {
+    const theme = getTheme();
+    const btn = $("btn-theme-toggle");
+    const iconEl = $("theme-icon");
+    const labelEl = $("theme-label");
+    if (iconEl) {
+      iconEl.innerHTML = theme === "light" ? ICON_SUN : ICON_MOON;
+    }
+    if (labelEl) {
+      labelEl.textContent = theme === "light" ? t("theme.light") : t("theme.dark");
+    }
+    if (btn) {
+      btn.title = theme === "light" ? t("theme.to_dark_title") : t("theme.to_light_title");
+    }
+  }
+
+  function setTheme(theme) {
+    const next = theme === "light" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch (_) {
+      // Ignore storage errors.
+    }
+    updateThemeToggleUi();
+    drawChart();
+  }
+
+  // ---- Language Switcher ----
+  function updateLangToggleUi() {
+    const activeLang = i18n ? i18n.getLang() : "zh-CN";
+    document.querySelectorAll("[data-lang-btn]").forEach((btn) => {
+      const isCurrent = btn.dataset.langBtn === activeLang;
+      btn.classList.toggle("active", isCurrent);
+      btn.setAttribute("aria-pressed", isCurrent ? "true" : "false");
+    });
+  }
+
+  function updateWsDotUi() {
+    const dot = $("ws-dot");
+    if (!dot) return;
+    if (state.wsStatus === "connected") {
+      dot.className = "brand-dot connected";
+      dot.title = t("ws.connected");
+    } else if (state.wsStatus === "disconnected") {
+      dot.className = "brand-dot disconnected";
+      dot.title = t("ws.reconnecting");
+    } else {
+      dot.className = "brand-dot";
+      dot.title = t("ws.connecting");
+    }
+  }
+
+  function updateSignalingControlsUi() {
+    const pauseBtn = $("btn-sig-pause");
+    if (pauseBtn) {
+      pauseBtn.textContent = state.paused ? t("sig.btn_resume") : t("sig.btn_pause");
+    }
+    if (state.selectedSeq === null) {
+      const detail = $("sig-detail-json");
+      if (detail) detail.textContent = t("sig.inspector_hint");
+    }
+  }
+
+  function rerenderLocalizedViews() {
+    updateLangToggleUi();
+    updateThemeToggleUi();
+    updateWsDotUi();
+    updateSignalingControlsUi();
+    renderHeader();
+    renderConfig();
+    renderEnbs();
+    renderUes();
+    renderSubscribers();
+    renderPcapSessions();
+    renderSignaling();
+    renderFlows(true);
+    renderFaults();
+    drawChart();
+  }
+
   // ---- Tabs ----
   document.querySelectorAll(".tab").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach((t) => {
-        t.classList.remove("active");
-        t.setAttribute("aria-selected", "false");
+      document.querySelectorAll(".tab").forEach((tabEl) => {
+        tabEl.classList.remove("active");
+        tabEl.setAttribute("aria-selected", "false");
       });
       document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
@@ -100,11 +211,18 @@
   // ---- Renderers ----
   function renderHeader() {
     if (state.health) {
-      $("sys-meta").textContent =
-        `v${state.health.version} | ${state.health.os}/${state.health.arch} | SCTP: ${state.health.sctp_backend}`;
+      $("sys-meta").textContent = t("header.sys_meta", {
+        version: state.health.version,
+        os: state.health.os,
+        arch: state.health.arch,
+        backend: state.health.sctp_backend,
+      });
       $("kpi-enbs").textContent = state.health.active_enbs;
       $("kpi-ues").textContent = state.health.active_ues;
       $("kpi-uptime").textContent = formatUptime(state.health.uptime_sec);
+    } else {
+      $("sys-meta").textContent = t("header.connecting");
+      $("kpi-uptime").textContent = formatUptime(0);
     }
     const endcCount = state.ues.filter((u) =>
       (u.bearers || []).some((b) => b.is_endc_sgnb)
@@ -133,16 +251,19 @@
         : `${mme.plmn.mcc}-${mme.plmn.mnc}`
       : "-";
     $("config-summary").innerHTML =
-      `MME: <strong>${escapeHtml(mme.name)}</strong> | PLMN: ${escapeHtml(plmn)} | ` +
-      `MMEGI: ${escapeHtml(mme.mmegi)} | MMEC: ${escapeHtml(mme.mmec)} | ` +
-      `UE Pool: ${escapeHtml(s1u.ue_ipv4_cidr)} | MTU: ${escapeHtml(s1u.mtu)}`;
+      `${escapeHtml(t("config.label.mme"))}: <strong>${escapeHtml(mme.name)}</strong> | ` +
+      `${escapeHtml(t("config.label.plmn"))}: ${escapeHtml(plmn)} | ` +
+      `${escapeHtml(t("config.label.mmegi"))}: ${escapeHtml(mme.mmegi)} | ` +
+      `${escapeHtml(t("config.label.mmec"))}: ${escapeHtml(mme.mmec)} | ` +
+      `${escapeHtml(t("config.label.ue_pool"))}: ${escapeHtml(s1u.ue_ipv4_cidr)} | ` +
+      `${escapeHtml(t("config.label.mtu"))}: ${escapeHtml(s1u.mtu)}`;
   }
 
   function renderEnbs() {
     $("enb-count-badge").textContent = state.enbs.length;
     const tbody = $("enbs-tbody");
     if (!state.enbs.length) {
-      tbody.innerHTML = `<tr><td colspan="7" class="empty">No eNBs connected</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="empty">${escapeHtml(t("enbs.empty"))}</td></tr>`;
       return;
     }
     tbody.innerHTML = state.enbs
@@ -153,18 +274,19 @@
             : enb.state === "connected"
               ? "badge-info"
               : "badge-err";
+        const stateLabel = translateMapped("enbs.state", enb.state);
         return `<tr>
           <td class="mono">${escapeHtml(enb.enb_id)}</td>
           <td>${escapeHtml(enb.enb_name || "-")}</td>
           <td class="mono">${escapeHtml(enb.peer_addr)}</td>
-          <td><span class="badge ${badgeCls}">${escapeHtml(enb.state)}</span></td>
+          <td><span class="badge ${badgeCls}">${escapeHtml(stateLabel)}</span></td>
           <td class="mono">${escapeHtml((enb.supported_tacs || []).join(", ") || "-")}</td>
           <td class="mono">${escapeHtml(enb.ue_count)}</td>
           <td>
-            <div class="btn-row" style="margin-top:0">
-              <button class="btn btn-ghost btn-sm" data-enb-reset="${escapeHtml(enb.enb_id)}">S1 Reset</button>
-              <button class="btn btn-ghost btn-sm" data-enb-disconnect="${escapeHtml(enb.enb_id)}" data-abort="false">Disconnect</button>
-              <button class="btn btn-danger btn-sm" data-enb-disconnect="${escapeHtml(enb.enb_id)}" data-abort="true">Abort</button>
+            <div class="btn-row btn-row-tight">
+              <button class="btn btn-ghost btn-sm" data-enb-reset="${escapeHtml(enb.enb_id)}">${escapeHtml(t("enbs.action.reset"))}</button>
+              <button class="btn btn-ghost btn-sm" data-enb-disconnect="${escapeHtml(enb.enb_id)}" data-abort="false">${escapeHtml(t("enbs.action.disconnect"))}</button>
+              <button class="btn btn-danger btn-sm" data-enb-disconnect="${escapeHtml(enb.enb_id)}" data-abort="true">${escapeHtml(t("enbs.action.abort"))}</button>
             </div>
           </td>
         </tr>`;
@@ -179,12 +301,12 @@
     const prevSelected = tfSelect.value;
 
     tfSelect.innerHTML =
-      `<option value="">-- Manual UL TEID --</option>` +
+      `<option value="">${escapeHtml(t("traffic.form.manual_teid_opt"))}</option>` +
       state.ues
         .map(
           (u) =>
             `<option value="${escapeHtml(u.imsi)}">${escapeHtml(u.imsi)} (${escapeHtml(
-              u.ue_ip || "no IP"
+              u.ue_ip || t("ues.no_ip")
             )})</option>`
         )
         .join("");
@@ -193,7 +315,7 @@
     }
 
     if (!state.ues.length) {
-      tbody.innerHTML = `<tr><td colspan="8" class="empty">No UE contexts active</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" class="empty">${escapeHtml(t("ues.empty"))}</td></tr>`;
       return;
     }
 
@@ -201,10 +323,10 @@
       .map((ue) => {
         const isEndc = (ue.bearers || []).some((b) => b.is_endc_sgnb);
         const ratBadge = isEndc
-          ? `<span class="badge badge-endc">5G EN-DC (SgNB)</span>`
+          ? `<span class="badge badge-endc">${escapeHtml(t("ues.rat.endc"))}</span>`
           : ue.dcnr_capable
-            ? `<span class="badge badge-info">4G LTE (DCNR)</span>`
-            : `<span class="badge badge-neutral">4G LTE</span>`;
+            ? `<span class="badge badge-info">${escapeHtml(t("ues.rat.lte_dcnr"))}</span>`
+            : `<span class="badge badge-neutral">${escapeHtml(t("ues.rat.lte"))}</span>`;
 
         const emmCls =
           ue.emm_state === "registered_connected"
@@ -214,13 +336,14 @@
               : ue.emm_state === "deregistered"
                 ? "badge-err"
                 : "badge-info";
+        const emmLabel = translateMapped("ues.emm", ue.emm_state);
 
         const secText = `${ue.ciphering_algo || "-"} / ${ue.integrity_algo || "-"}`;
         const bearersText =
           (ue.bearers || [])
             .map(
               (b) =>
-                `EBI ${b.ebi} (QCI ${b.qci}, UL=${b.ul_teid}${
+                `EBI ${escapeHtml(b.ebi)} (QCI ${escapeHtml(b.qci)}, UL=${escapeHtml(b.ul_teid)}${
                   b.is_endc_sgnb ? ", SgNB" : ""
                 })`
             )
@@ -228,18 +351,18 @@
 
         return `<tr>
           <td class="mono">${escapeHtml(ue.imsi)}</td>
-          <td class="mono">${escapeHtml(ue.enb_id)}<br><span style="color:var(--text-muted)">MME:${escapeHtml(ue.mme_ue_s1ap_id)} eNB:${escapeHtml(ue.enb_ue_s1ap_id)}</span></td>
-          <td><span class="badge ${emmCls}">${escapeHtml(ue.emm_state)}</span></td>
+          <td class="mono">${escapeHtml(ue.enb_id)}<br><span class="sub-meta">MME:${escapeHtml(ue.mme_ue_s1ap_id)} eNB:${escapeHtml(ue.enb_ue_s1ap_id)}</span></td>
+          <td><span class="badge ${emmCls}">${escapeHtml(emmLabel)}</span></td>
           <td>${ratBadge}</td>
           <td class="mono">${escapeHtml(ue.ue_ip || "-")}</td>
           <td class="mono">${escapeHtml(secText)}</td>
           <td class="mono">${bearersText}</td>
           <td>
-            <div class="btn-row" style="margin-top:0">
-              <button class="btn btn-primary btn-sm" data-ue-add-bearer="${escapeHtml(ue.imsi)}">+ Bearer</button>
-              <button class="btn btn-ghost btn-sm" data-ue-action="paging" data-imsi="${escapeHtml(ue.imsi)}">Paging</button>
-              <button class="btn btn-ghost btn-sm" data-ue-action="release-context" data-imsi="${escapeHtml(ue.imsi)}">Release</button>
-              <button class="btn btn-danger btn-sm" data-ue-action="detach" data-imsi="${escapeHtml(ue.imsi)}">Detach</button>
+            <div class="btn-row btn-row-tight">
+              <button class="btn btn-primary btn-sm" data-ue-add-bearer="${escapeHtml(ue.imsi)}">${escapeHtml(t("ues.action.add_bearer"))}</button>
+              <button class="btn btn-ghost btn-sm" data-ue-action="paging" data-imsi="${escapeHtml(ue.imsi)}">${escapeHtml(t("ues.action.paging"))}</button>
+              <button class="btn btn-ghost btn-sm" data-ue-action="release-context" data-imsi="${escapeHtml(ue.imsi)}">${escapeHtml(t("ues.action.release"))}</button>
+              <button class="btn btn-danger btn-sm" data-ue-action="detach" data-imsi="${escapeHtml(ue.imsi)}">${escapeHtml(t("ues.action.detach"))}</button>
             </div>
           </td>
         </tr>`;
@@ -251,7 +374,7 @@
     $("sub-count-badge").textContent = state.subscribers.length;
     const tbody = $("subs-tbody");
     if (!state.subscribers.length) {
-      tbody.innerHTML = `<tr><td colspan="8" class="empty">No subscribers loaded</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" class="empty">${escapeHtml(t("subs.empty"))}</td></tr>`;
       return;
     }
     tbody.innerHTML = state.subscribers
@@ -263,34 +386,36 @@
         <td class="mono">${escapeHtml(s.apn)}</td>
         <td class="mono">${escapeHtml(s.default_qci)}</td>
         <td class="mono">${escapeHtml(formatBps(s.ue_ambr_dl))} / ${escapeHtml(formatBps(s.ue_ambr_ul))}</td>
-        <td>${s.allow_endc ? `<span class="badge badge-endc">Allowed</span>` : `<span class="badge badge-neutral">4G Only</span>`}</td>
-        <td><button class="btn btn-danger btn-sm" data-sub-del="${escapeHtml(s.imsi)}">Delete</button></td>
+        <td>${s.allow_endc ? `<span class="badge badge-endc">${escapeHtml(t("subs.endc.allowed"))}</span>` : `<span class="badge badge-neutral">${escapeHtml(t("subs.endc.lte_only"))}</span>`}</td>
+        <td><button class="btn btn-danger btn-sm" data-sub-del="${escapeHtml(s.imsi)}">${escapeHtml(t("subs.action.delete"))}</button></td>
       </tr>`
       )
       .join("");
   }
 
   function renderPcapSessions() {
-    $("pcap-count-badge").textContent = `${state.pcapActive.length} active`;
+    $("pcap-count-badge").textContent = t("pcap.active_badge", { count: state.pcapActive.length });
     const list = $("pcap-sessions-list");
     const chips = [];
     for (const s of state.pcapActive) {
+      const modeLabel = translateMapped("pcap.gtpu_short", s.gtpu_mode);
       chips.push(`<div class="pcap-chip">
-        <span class="badge badge-ok">REC</span>
-        <span>${escapeHtml(s.name)} (${escapeHtml(s.id)}) [${escapeHtml(s.gtpu_mode)}]</span>
-        <button class="btn btn-danger btn-sm" data-pcap-stop="${escapeHtml(s.id)}">Stop</button>
-        <a class="btn btn-ghost btn-sm" href="/api/v1/pcap/sessions/${encodeURIComponent(s.id)}/download">Download</a>
+        <span class="badge badge-ok">${escapeHtml(t("pcap.badge.rec"))}</span>
+        <span>${escapeHtml(s.name)} (${escapeHtml(s.id)}) [${escapeHtml(modeLabel)}]</span>
+        <button class="btn btn-danger btn-sm" data-pcap-stop="${escapeHtml(s.id)}">${escapeHtml(t("pcap.btn_stop"))}</button>
+        <a class="btn btn-ghost btn-sm" href="/api/v1/pcap/sessions/${encodeURIComponent(s.id)}/download">${escapeHtml(t("pcap.btn_download"))}</a>
       </div>`);
     }
     for (const s of state.pcapStopped) {
+      const pktText = t("pcap.pkts_count", { count: s.total_packets });
       chips.push(`<div class="pcap-chip">
-        <span class="badge badge-neutral">DONE</span>
-        <span>${escapeHtml(s.name)} (${escapeHtml(s.id)}) — ${escapeHtml(s.total_packets)} pkts</span>
-        <a class="btn btn-primary btn-sm" href="/api/v1/pcap/sessions/${encodeURIComponent(s.id)}/download">Download .pcapng</a>
+        <span class="badge badge-neutral">${escapeHtml(t("pcap.badge.done"))}</span>
+        <span>${escapeHtml(s.name)} (${escapeHtml(s.id)}) — ${escapeHtml(pktText)}</span>
+        <a class="btn btn-primary btn-sm" href="/api/v1/pcap/sessions/${encodeURIComponent(s.id)}/download">${escapeHtml(t("pcap.btn_download_pcapng"))}</a>
       </div>`);
     }
     list.innerHTML =
-      chips.join("") || `<span style="color:var(--text-muted);font-size:12px;">No PCAPNG capture sessions running.</span>`;
+      chips.join("") || `<span class="pcap-empty">${escapeHtml(t("pcap.empty"))}</span>`;
   }
 
   function renderSignaling() {
@@ -308,7 +433,10 @@
     });
 
     if (!filtered.length) {
-      tbody.innerHTML = `<tr><td colspan="8" class="empty">No matching signaling events</td></tr>`;
+      const emptyKey = state.events.length === 0 && !imsiFilter && !textFilter
+        ? "sig.empty_waiting"
+        : "sig.empty_no_match";
+      tbody.innerHTML = `<tr><td colspan="8" class="empty">${escapeHtml(t(emptyKey))}</td></tr>`;
       return;
     }
 
@@ -338,16 +466,17 @@
       .join("");
   }
 
-  function renderFlows() {
+  function renderFlows(forceRebuild = false) {
     $("flow-count-badge").textContent = state.flows.length;
     const tbody = $("flows-tbody");
     if (!state.flows.length) {
-      tbody.innerHTML = `<tr><td colspan="11" class="empty">No active traffic flows</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="11" class="empty">${escapeHtml(t("flows.empty"))}</td></tr>`;
       return;
     }
 
     const existingRows = [...tbody.querySelectorAll("tr[data-flow-row]")];
     const sameFlowSet =
+      !forceRebuild &&
       existingRows.length === state.flows.length &&
       existingRows.every((row, idx) => row.dataset.flowRow === String(state.flows[idx].flow_id));
 
@@ -387,11 +516,11 @@
           <td class="mono" data-cell="sw">${escapeHtml(f.tunnel_switches)}</td>
           <td>
             <div class="inline-rate-edit">
-              <input type="number" class="input-rate" min="0.1" step="0.5" placeholder="Mbps" value="${escapeHtml(draft)}" data-flow-rate-input="${escapeHtml(f.flow_id)}" />
-              <button class="btn btn-primary btn-sm" type="button" data-flow-rate-apply="${escapeHtml(f.flow_id)}">Set</button>
+              <input type="number" class="input-rate" min="0.1" step="0.5" placeholder="${escapeHtml(t("flows.rate_placeholder"))}" value="${escapeHtml(draft)}" data-flow-rate-input="${escapeHtml(f.flow_id)}" />
+              <button class="btn btn-primary btn-sm" type="button" data-flow-rate-apply="${escapeHtml(f.flow_id)}">${escapeHtml(t("flows.btn_set"))}</button>
             </div>
           </td>
-          <td><button class="btn btn-danger btn-sm" data-flow-stop="${escapeHtml(f.flow_id)}">Stop</button></td>
+          <td><button class="btn btn-danger btn-sm" data-flow-stop="${escapeHtml(f.flow_id)}">${escapeHtml(t("flows.btn_stop"))}</button></td>
         </tr>`;
       })
       .join("");
@@ -403,12 +532,25 @@
     const ctx = canvas.getContext("2d");
     const w = canvas.width;
     const h = canvas.height;
-    ctx.clearRect(0, 0, w, h);
 
-    ctx.strokeStyle = "#1e293b";
+    const styles = getComputedStyle(document.documentElement);
+    const bgColor = styles.getPropertyValue("--chart-bg").trim() || "#0b1120";
+    const gridColor = styles.getPropertyValue("--chart-grid").trim() || "#1e293b";
+    const textColor = styles.getPropertyValue("--chart-text").trim() || "#cbd5e1";
+    const mutedColor = styles.getPropertyValue("--chart-muted").trim() || "#94a3b8";
+    const dlColor = styles.getPropertyValue("--chart-dl").trim() || "#06b6d4";
+    const dlFill = styles.getPropertyValue("--chart-dl-fill").trim() || "rgba(6, 182, 212, 0.12)";
+    const ulColor = styles.getPropertyValue("--chart-ul").trim() || "#a855f7";
+    const ulFill = styles.getPropertyValue("--chart-ul-fill").trim() || "rgba(168, 85, 247, 0.12)";
+    const fontMono = styles.getPropertyValue("--mono").trim() || "monospace";
+
+    ctx.fillStyle = bgColor;
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.strokeStyle = gridColor;
     ctx.lineWidth = 1;
     for (let i = 1; i <= 3; i++) {
-      const y = (h / 4) * i;
+      const y = Math.round((h / 4) * i) + 0.5;
       ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(w, y);
@@ -417,9 +559,9 @@
 
     const pts = state.chartHistory;
     if (!pts.length) {
-      ctx.fillStyle = "#64748b";
-      ctx.font = "12px monospace";
-      ctx.fillText("Waiting for traffic telemetry...", 16, h / 2);
+      ctx.fillStyle = mutedColor;
+      ctx.font = `12px ${fontMono}`;
+      ctx.fillText(t("chart.waiting"), 16, h / 2);
       return;
     }
 
@@ -428,29 +570,52 @@
       ...pts.map((p) => Math.max(p.dlMbps, p.ulMbps))
     );
 
-    const plotLine = (key, color) => {
-      ctx.strokeStyle = color;
+    const padTop = 24;
+    const padBottom = 16;
+    const padX = 10;
+    const plotH = h - padTop - padBottom;
+
+    const plotSeries = (key, strokeColor, fillColor) => {
+      const coords = pts.map((p, idx) => {
+        const x = pts.length === 1 ? w - padX : (idx / (MAX_CHART_POINTS - 1)) * (w - padX * 2) + padX;
+        const y = h - padBottom - (p[key] / maxMbps) * plotH;
+        return { x, y };
+      });
+
+      if (coords.length > 1) {
+        ctx.fillStyle = fillColor;
+        ctx.beginPath();
+        ctx.moveTo(coords[0].x, h - padBottom);
+        coords.forEach((pt) => ctx.lineTo(pt.x, pt.y));
+        ctx.lineTo(coords[coords.length - 1].x, h - padBottom);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      ctx.strokeStyle = strokeColor;
       ctx.lineWidth = 2;
       ctx.beginPath();
-      pts.forEach((p, idx) => {
-        const x = pts.length === 1 ? w : (idx / (MAX_CHART_POINTS - 1)) * (w - 20) + 10;
-        const y = h - 18 - (p[key] / maxMbps) * (h - 36);
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+      coords.forEach((pt, idx) => {
+        if (idx === 0) ctx.moveTo(pt.x, pt.y);
+        else ctx.lineTo(pt.x, pt.y);
       });
       ctx.stroke();
     };
 
-    plotLine("dlMbps", "#06b6d4");
-    plotLine("ulMbps", "#a855f7");
+    plotSeries("dlMbps", dlColor, dlFill);
+    plotSeries("ulMbps", ulColor, ulFill);
 
     const latest = pts[pts.length - 1];
-    ctx.fillStyle = "#cbd5e1";
-    ctx.font = "11px monospace";
+    ctx.fillStyle = textColor;
+    ctx.font = `11px ${fontMono}`;
     ctx.fillText(
-      `Peak: ${maxMbps.toFixed(2)} Mbps | Now DL: ${latest.dlMbps.toFixed(2)} Mbps | UL: ${latest.ulMbps.toFixed(2)} Mbps`,
+      t("chart.status_line", {
+        peak: maxMbps.toFixed(2),
+        dl: latest.dlMbps.toFixed(2),
+        ul: latest.ulMbps.toFixed(2),
+      }),
       10,
-      14
+      15
     );
   }
 
@@ -458,7 +623,7 @@
     $("fault-count-badge").textContent = state.faults.length;
     const tbody = $("faults-tbody");
     if (!state.faults.length) {
-      tbody.innerHTML = `<tr><td colspan="8" class="empty">No fault injection rules configured (zero-overhead fast path active)</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" class="empty">${escapeHtml(t("faults.empty"))}</td></tr>`;
       return;
     }
     tbody.innerHTML = state.faults
@@ -473,18 +638,18 @@
           .join(", ");
         return `<tr>
           <td class="mono">${escapeHtml(r.id)}</td>
-          <td>${r.enabled ? `<span class="badge badge-ok">ENABLED</span>` : `<span class="badge badge-neutral">DISABLED</span>`}</td>
+          <td>${r.enabled ? `<span class="badge badge-ok">${escapeHtml(t("faults.status.enabled"))}</span>` : `<span class="badge badge-neutral">${escapeHtml(t("faults.status.disabled"))}</span>`}</td>
           <td class="mono">${escapeHtml(r.priority)}</td>
           <td class="mono">${escapeHtml(r.hook_point)}</td>
           <td class="mono">${escapeHtml(matcherSummary)}</td>
           <td class="mono">${escapeHtml(actionSummary)}</td>
           <td class="mono">${escapeHtml(item.total_matches)} / <strong>${escapeHtml(item.applied_hits)}</strong></td>
           <td>
-            <div class="btn-row" style="margin-top:0">
+            <div class="btn-row btn-row-tight">
               <button class="btn btn-ghost btn-sm" data-fault-toggle="${escapeHtml(r.id)}" data-next="${!r.enabled}">
-                ${r.enabled ? "Disable" : "Enable"}
+                ${escapeHtml(r.enabled ? t("faults.btn.disable") : t("faults.btn.enable"))}
               </button>
-              <button class="btn btn-danger btn-sm" data-fault-del="${escapeHtml(r.id)}">Delete</button>
+              <button class="btn btn-danger btn-sm" data-fault-del="${escapeHtml(r.id)}">${escapeHtml(t("faults.btn.delete"))}</button>
             </div>
           </td>
         </tr>`;
@@ -523,7 +688,7 @@
       renderFlows();
       renderPcapSessions();
     } catch (err) {
-      toast(`Refresh failed: ${err.message}`, "err");
+      toast(t("toast.refresh_failed", { error: err.message }), "err");
     }
   }
 
@@ -531,20 +696,20 @@
   function connectWs() {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${proto}//${location.host}/api/v1/ws/events?topics=all`;
-    const dot = $("ws-dot");
-    dot.className = "brand-dot";
+    state.wsStatus = "connecting";
+    updateWsDotUi();
 
     const ws = new WebSocket(url);
     state.ws = ws;
 
     ws.onopen = () => {
-      dot.className = "brand-dot connected";
-      dot.title = "WebSocket Connected";
+      state.wsStatus = "connected";
+      updateWsDotUi();
     };
 
     ws.onclose = () => {
-      dot.className = "brand-dot disconnected";
-      dot.title = "WebSocket Reconnecting...";
+      state.wsStatus = "disconnected";
+      updateWsDotUi();
       setTimeout(connectWs, 2000);
     };
 
@@ -575,6 +740,28 @@
     };
   }
 
+  // ---- Theme & Language Controls ----
+  document.querySelectorAll("[data-lang-btn]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (i18n) {
+        i18n.setLang(btn.dataset.langBtn);
+      }
+    });
+  });
+
+  const themeBtn = $("btn-theme-toggle");
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      setTheme(getTheme() === "dark" ? "light" : "dark");
+    });
+  }
+
+  if (i18n) {
+    i18n.onChange(() => {
+      rerenderLocalizedViews();
+    });
+  }
+
   // ---- Event Handlers ----
   $("btn-refresh").addEventListener("click", refreshAll);
 
@@ -583,7 +770,7 @@
       const ciphering_order = $("input-eea-order").value.split(",").map((s) => s.trim()).filter(Boolean);
       const integrity_order = $("input-eia-order").value.split(",").map((s) => s.trim()).filter(Boolean);
       await api("PATCH", "/api/v1/config/security", { ciphering_order, integrity_order });
-      toast("Security algorithm order updated");
+      toast(t("toast.security_updated"));
       refreshAll();
     } catch (err) {
       toast(err.message, "err");
@@ -609,7 +796,7 @@
   $("btn-submit-sub").addEventListener("click", async () => {
     try {
       const imsi = $("sub-imsi").value.trim();
-      if (!imsi) throw new Error("IMSI is required");
+      if (!imsi) throw new Error(t("toast.imsi_required"));
       await api("PUT", `/api/v1/subscribers/${encodeURIComponent(imsi)}`, {
         auth_algo: $("sub-algo").value,
         k: $("sub-k").value.trim(),
@@ -619,7 +806,7 @@
         ue_ambr_ul: Number($("sub-ambr-ul").value),
         allow_endc: $("sub-endc").checked,
       });
-      toast(`Subscriber ${imsi} saved`);
+      toast(t("toast.subscriber_saved", { imsi }));
       $("add-sub-box").classList.add("hidden");
       refreshAll();
     } catch (err) {
@@ -640,7 +827,7 @@
       const id = enbReset.dataset.enbReset;
       try {
         await api("POST", `/api/v1/enbs/${encodeURIComponent(id)}/reset`);
-        toast(`S1 Reset sent to ${id}`);
+        toast(t("toast.enb_reset_sent", { id }));
         refreshAll();
       } catch (err) {
         toast(err.message, "err");
@@ -654,7 +841,7 @@
       const abort = enbDisconnect.dataset.abort !== "false";
       try {
         await api("POST", `/api/v1/enbs/${encodeURIComponent(id)}/disconnect`, { abort });
-        toast(`${abort ? "SCTP Abort" : "SCTP Shutdown"} sent to ${id}`);
+        toast(t(abort ? "toast.enb_abort_sent" : "toast.enb_shutdown_sent", { id }));
         refreshAll();
       } catch (err) {
         toast(err.message, "err");
@@ -671,7 +858,7 @@
         : { qci };
       try {
         const res = await api("POST", `/api/v1/ues/${encodeURIComponent(imsi)}/bearers`, body);
-        toast(`Dedicated bearer EBI ${res.ebi} (QCI ${res.qci}) setup sent for ${imsi}`);
+        toast(t("toast.bearer_created", { ebi: res.ebi, qci: res.qci, imsi }));
         refreshAll();
       } catch (err) {
         toast(err.message, "err");
@@ -685,7 +872,7 @@
       const imsi = ueBtn.dataset.imsi;
       try {
         await api("POST", `/api/v1/ues/${encodeURIComponent(imsi)}/${action}`, {});
-        toast(`Triggered ${action} for ${imsi}`);
+        toast(t("toast.ue_action_sent", { action: translateUeAction(action), imsi }));
         refreshAll();
       } catch (err) {
         toast(err.message, "err");
@@ -698,7 +885,7 @@
       const imsi = subDel.dataset.subDel;
       try {
         await api("DELETE", `/api/v1/subscribers/${encodeURIComponent(imsi)}`);
-        toast(`Deleted subscriber ${imsi}`);
+        toast(t("toast.subscriber_deleted", { imsi }));
         refreshAll();
       } catch (err) {
         toast(err.message, "err");
@@ -718,7 +905,7 @@
           name: activeMeta ? activeMeta.name : id,
           total_packets: total,
         });
-        toast(`Stopped capture ${id} (${total} packets flushed)`);
+        toast(t("toast.pcap_stopped", { id, count: total }));
         refreshAll();
       } catch (err) {
         toast(err.message, "err");
@@ -744,7 +931,7 @@
       const input = document.querySelector(`[data-flow-rate-input="${CSS.escape(fid)}"]`);
       const mbps = Number(input ? input.value : NaN);
       if (!Number.isFinite(mbps) || mbps <= 0) {
-        toast("Enter a positive rate in Mbps", "err");
+        toast(t("toast.flow_rate_invalid"), "err");
         return;
       }
       try {
@@ -752,7 +939,7 @@
           rate_mbps: mbps,
         });
         state.flowRateDrafts[fid] = String(mbps);
-        toast(`Updated flow #${fid} live rate to ${mbps} Mbps`);
+        toast(t("toast.flow_rate_updated", { id: fid, mbps }));
         refreshAll();
       } catch (err) {
         toast(err.message, "err");
@@ -766,7 +953,7 @@
       try {
         await api("DELETE", `/api/v1/traffic/flows/${encodeURIComponent(fid)}`);
         delete state.flowRateDrafts[fid];
-        toast(`Stopped traffic flow #${fid}`);
+        toast(t("toast.flow_stopped", { id: fid }));
         refreshAll();
       } catch (err) {
         toast(err.message, "err");
@@ -780,7 +967,7 @@
       const enabled = faultToggle.dataset.next === "true";
       try {
         await api("PATCH", `/api/v1/faults/${encodeURIComponent(id)}`, { enabled });
-        toast(`Rule ${id} ${enabled ? "enabled" : "disabled"}`);
+        toast(t(enabled ? "toast.fault_enabled" : "toast.fault_disabled", { id }));
         refreshAll();
       } catch (err) {
         toast(err.message, "err");
@@ -793,7 +980,7 @@
       const id = faultDel.dataset.faultDel;
       try {
         await api("DELETE", `/api/v1/faults/${encodeURIComponent(id)}`);
-        toast(`Deleted fault rule ${id}`);
+        toast(t("toast.fault_deleted", { id }));
         refreshAll();
       } catch (err) {
         toast(err.message, "err");
@@ -811,7 +998,7 @@
         gtpu_mode,
         gtpu_sample_rate: 100,
       });
-      toast(`Started PCAPNG session ${info.id}`);
+      toast(t("toast.pcap_started", { id: info.id }));
       refreshAll();
     } catch (err) {
       toast(err.message, "err");
@@ -823,12 +1010,12 @@
   $("sig-filter-text").addEventListener("input", renderSignaling);
   $("btn-sig-pause").addEventListener("click", () => {
     state.paused = !state.paused;
-    $("btn-sig-pause").textContent = state.paused ? "Resume" : "Pause";
+    updateSignalingControlsUi();
   });
   $("btn-sig-clear").addEventListener("click", () => {
     state.events = [];
     state.selectedSeq = null;
-    $("sig-detail-json").textContent = "Click any signaling event row to inspect fields and raw hex PDU.";
+    updateSignalingControlsUi();
     renderSignaling();
   });
 
@@ -858,7 +1045,7 @@
         echo_loopback: $("tf-echo").checked,
       };
       const res = await api("POST", "/api/v1/traffic/flows", payload);
-      toast(`Started traffic flow #${res.flow_id}`);
+      toast(t("toast.flow_started", { id: res.flow_id }));
       refreshAll();
     } catch (err) {
       toast(err.message, "err");
@@ -925,7 +1112,7 @@
       if (!rule) return;
       try {
         await api("POST", "/api/v1/faults", rule);
-        toast(`Installed fault preset: ${rule.id}`);
+        toast(t("toast.fault_preset_installed", { id: rule.id }));
         refreshAll();
       } catch (err) {
         toast(err.message, "err");
@@ -943,7 +1130,7 @@
     try {
       const rule = JSON.parse($("custom-fault-json").value);
       await api("POST", "/api/v1/faults", rule);
-      toast(`Upserted rule: ${rule.id}`);
+      toast(t("toast.fault_upserted", { id: rule.id }));
       $("custom-fault-box").classList.add("hidden");
       refreshAll();
     } catch (err) {
@@ -954,7 +1141,7 @@
   $("btn-fault-clear").addEventListener("click", async () => {
     try {
       await api("DELETE", "/api/v1/faults");
-      toast("Cleared all fault rules");
+      toast(t("toast.fault_cleared"));
       refreshAll();
     } catch (err) {
       toast(err.message, "err");
@@ -962,6 +1149,10 @@
   });
 
   // ---- Boot ----
+  if (i18n) {
+    i18n.applyTranslations(document);
+  }
+  rerenderLocalizedViews();
   refreshAll();
   connectWs();
   setInterval(refreshAll, 3000);
