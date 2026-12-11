@@ -226,6 +226,7 @@ class TestManifestAndFetchSpecs(unittest.TestCase):
             [sys.executable, str(TOOLS_DIR / "fetch_specs.py"), "--list", "--json"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=True,
         )
         specs = json.loads(p_list.stdout)
@@ -242,6 +243,7 @@ class TestManifestAndFetchSpecs(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=True,
         )
         plan = json.loads(p_dry.stdout)
@@ -478,6 +480,7 @@ class TestFts5IndexAndMcpServer(unittest.TestCase):
             input=stdin_payload,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=15,
             check=True,
         )

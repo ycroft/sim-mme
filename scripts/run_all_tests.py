@@ -78,6 +78,8 @@ def _run_cmd(
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     merged_env = os.environ.copy()
+    merged_env.setdefault("PYTHONUTF8", "1")
+    merged_env.setdefault("PYTHONIOENCODING", "utf-8")
     if env:
         merged_env.update(env)
 
@@ -485,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
     results: list[SuiteResult] = []
     for idx, name in enumerate(selected, start=1):
         _, fn, help_text = suite_map[name]
-        print(f"[{idx}/{len(selected)}] Running {name:<15} — {help_text}", flush=True)
+        print(f"[{idx}/{len(selected)}] Running {name:<15} - {help_text}", flush=True)
         res = fn(args)
         results.append(res)
         print(
