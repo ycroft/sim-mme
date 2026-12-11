@@ -19,3 +19,12 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+mme-crypto = { workspace = true }
+mme-fault = { workspace = true }
+mme-gtpu = { workspace = true }
+mme-nas = { workspace = true }
+mme-pcap = { workspace = true }
+mme-s1ap = { workspace = true }
+mme-transport = { workspace = true }

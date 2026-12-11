@@ -6,7 +6,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytes = { workspace = true }
 dashmap = { workspace = true }
+hex = { workspace = true }
 mme-common = { workspace = true }
 mme-crypto = { workspace = true }
 mme-fault = { workspace = true }
@@ -15,6 +17,9 @@ mme-nas = { workspace = true }
 mme-pcap = { workspace = true }
 mme-s1ap = { workspace = true }
 mme-transport = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

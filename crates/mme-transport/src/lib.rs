@@ -1,10 +1,33 @@
-//! `mme-transport` — Strict cross-platform (Windows / Linux) transport HAL.
+//! `mme-transport` — Strict cross-platform (Windows / Linux) transport HAL & Pure-Rust Userspace SCTP stack.
 //!
-//! Planned responsibilities (see `docs/requirements/02-system-architecture.md`):
-//! - Unified `SctpListener` / `SctpAssociation` async traits (PPID = 18 for S1AP).
-//! - Pure-Rust userspace SCTP state machine (RFC 4960 / RFC 9260) over Raw Socket, Npcap L2, or In-Memory carriers.
-//! - Optional Linux native `lksctp` backend.
-//! - High-throughput S1-U UDP socket pool and optional TUN / Wintun bridge.
+//! Responsibilities (see `docs/requirements/02-system-architecture.md`):
+//! - Unified [`SctpListener`] and [`SctpAssociation`] async traits (`PPID = 18` for S1AP).
+//! - Panic-free RFC 4960 / RFC 9260 SCTP wire packet & chunk codec with hardware-accelerated CRC32c.
+//! - Pluggable [`IpPacketCarrier`] backends: [`MemoryCarrier`], [`UdpEncapCarrier`], [`RawSocketCarrier`],
+//!   and Windows L2 Npcap virtual-IP / Linux `lksctp` adapter hooks.
+//! - Pure-Rust userspace SCTP server ([`UserspaceSctpListener`]) and client ([`UserspaceSctpClient`]).
+//! - High-throughput cross-platform S1-U GTP-U UDP socket helper ([`bind_gtpu_udp_socket`]).
+
+pub mod error;
+pub mod sctp;
+pub mod udp;
+
+pub use error::TransportError;
+pub use sctp::carrier::{
+    strip_ipv4_header, IpPacketCarrier, MemoryCarrier, MemoryHub, NpcapCarrier, NpcapCarrierConfig,
+    PacketAction, PacketFilter, RawSocketCarrier, TransportBackend, UdpEncapCarrier,
+};
+pub use sctp::packet::{
+    compute_crc32c, ErrorCause, GapAckBlock, SctpChunk, SctpPacket, TlvParam,
+};
+pub use sctp::userspace::{
+    UserspaceSctpAssociation, UserspaceSctpClient, UserspaceSctpConfig, UserspaceSctpListener,
+};
+pub use sctp::{
+    SctpAssociation, SctpListener, SctpMessage, S1AP_PORT, S1AP_PPID, SCTP_IP_PROTOCOL,
+    SCTP_UDP_ENCAP_PORT,
+};
+pub use udp::{bind_gtpu_udp_socket, DEFAULT_GTPU_SOCKET_BUF_SIZE, GTPU_PORT};
 
 /// Crate name identifier.
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
@@ -12,9 +35,9 @@ pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 /// Crate version from Cargo metadata.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Returns a human-readable health marker for M0 workspace scaffolding checks.
+/// Returns a human-readable health marker for diagnostics.
 pub fn health_status() -> &'static str {
-    "mme-transport: scaffold ready (M0)"
+    "mme-transport: userspace SCTP + cross-platform HAL ready (M1)"
 }
 
 #[cfg(test)]
@@ -26,5 +49,8 @@ mod tests {
         assert_eq!(CRATE_NAME, "mme-transport");
         assert!(!VERSION.is_empty());
         assert!(!health_status().is_empty());
+        assert_eq!(S1AP_PPID, 18);
+        assert_eq!(S1AP_PORT, 36412);
+        assert_eq!(GTPU_PORT, 2152);
     }
 }

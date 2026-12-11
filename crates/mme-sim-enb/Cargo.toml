@@ -6,12 +6,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytes = { workspace = true }
+hex = { workspace = true }
 mme-common = { workspace = true }
 mme-crypto = { workspace = true }
 mme-gtpu = { workspace = true }
 mme-nas = { workspace = true }
 mme-s1ap = { workspace = true }
 mme-transport = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

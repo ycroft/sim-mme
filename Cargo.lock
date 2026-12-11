@@ -432,7 +432,14 @@ dependencies = [
  "mme-api",
  "mme-common",
  "mme-core",
+ "mme-crypto",
+ "mme-fault",
+ "mme-gtpu",
+ "mme-nas",
+ "mme-pcap",
+ "mme-s1ap",
  "mme-sim-enb",
+ "mme-transport",
  "thiserror",
  "tokio",
  "tracing",
@@ -455,7 +462,9 @@ dependencies = [
 name = "mme-core"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "dashmap",
+ "hex",
  "mme-common",
  "mme-crypto",
  "mme-fault",
@@ -464,6 +473,9 @@ dependencies = [
  "mme-pcap",
  "mme-s1ap",
  "mme-transport",
+ "rand",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "tracing",
@@ -475,9 +487,12 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "cmac",
+ "hex",
  "hmac",
  "mme-common",
  "rand",
+ "serde",
+ "serde_json",
  "sha2",
  "thiserror",
 ]
@@ -486,10 +501,13 @@ dependencies = [
 name = "mme-fault"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "dashmap",
+ "hex",
  "mme-common",
- "mme-nas",
  "mme-s1ap",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "tracing",
@@ -502,10 +520,13 @@ dependencies = [
  "arc-swap",
  "bytes",
  "dashmap",
+ "hex",
  "mme-common",
- "mme-pcap",
- "mme-transport",
+ "serde",
+ "serde_json",
+ "socket2 0.5.10",
  "thiserror",
+ "tokio",
  "tracing",
 ]
 
@@ -514,9 +535,11 @@ name = "mme-nas"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "hex",
  "mme-common",
  "mme-crypto",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -525,7 +548,9 @@ name = "mme-pcap"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "crc32c",
  "mme-common",
+ "serde",
  "thiserror",
  "tokio",
  "tracing",
@@ -536,8 +561,10 @@ name = "mme-s1ap"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "hex",
  "mme-common",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -545,12 +572,15 @@ dependencies = [
 name = "mme-sim-enb"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "hex",
  "mme-common",
  "mme-crypto",
  "mme-gtpu",
  "mme-nas",
  "mme-s1ap",
  "mme-transport",
+ "serde",
  "thiserror",
  "tokio",
  "tracing",
@@ -563,7 +593,11 @@ dependencies = [
  "async-trait",
  "bytes",
  "crc32c",
+ "dashmap",
+ "hmac",
  "mme-common",
+ "rand",
+ "sha2",
  "socket2 0.5.10",
  "thiserror",
  "tokio",
