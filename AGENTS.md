@@ -63,6 +63,7 @@ mme-simulator/
 ├── kb/                                # 本地 3GPP 协议真源知识库（specs/asn1/dictionaries/vectors/tools + kb_mcp_server.py）
 ├── autotest/                          # 面向真实基站的 Python pytest 自动化测试工程（MmeClient/ADB/AT/Mock/41 用例）
 ├── scripts/
+│   ├── run_all_tests.py               # 一键全量测试与 CI 门禁入口（串行覆盖全 10 类测试 + 可选吞吐基准）
 │   ├── tshark_cross_verify.py         # Wireshark tshark 5.0.0 第三方标准交叉验真脚本
 │   ├── system_test_webui_api.py       # 23 项网管与全功能真机系统测试脚本
 │   └── system_test_chaos.py           # 5 项强杀混沌与生命周期系统测试脚本
@@ -109,6 +110,18 @@ mme-simulator/
 ## 4. 快速上手与回归验证命令
 
 ### 一键完整回归门禁（修改代码后推荐执行）
+```powershell
+# 一键全量 CI 门禁（自动按序执行 Rust 237 用例/Clippy/lksctp + Wireshark tshark 5.0.0 + KB/MCP + pytest + Web JS/i18n + 28 项真机系统测试）
+python scripts/run_all_tests.py
+
+# 常用选项：
+python scripts/run_all_tests.py --list                              # 查看全部 11 个测试套件
+python scripts/run_all_tests.py --fast                              # 快速 PR 门禁（跳过 2 套 ~60s 活体系统测试）
+python scripts/run_all_tests.py --only rust-test,tshark-verify      # 仅运行指定套件
+python scripts/run_all_tests.py --include-bench --json-report ci.json  # 附加 release 灌包基准并输出 JSON 报告
+```
+
+如需单独分步执行各项检查：
 ```powershell
 # 1. 全量 Rust 单元测试 + 6-Crate proptest Fuzz + 双站 E2E + 32 eNB/2048 UE 压测（237+ 用例）
 cargo test --workspace
