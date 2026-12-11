@@ -580,3 +580,83 @@ async fn live_wintun_device_open_when_env_set() {
     assert_eq!(dev.name(), "MME-Live-Test");
     assert_eq!(dev.mtu(), DEFAULT_TUN_MTU);
 }
+
+#[tokio::test]
+async fn udp_encap_listener_survives_abrupt_client_drop_and_heartbeat_icmp_reset() {
+    use mme_transport::UdpEncapCarrier;
+    use std::time::Duration;
+
+    let server_carrier: Arc<dyn IpPacketCarrier> = Arc::new(
+        UdpEncapCarrier::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind server UdpEncapCarrier"),
+    );
+    let server_addr = server_carrier.local_addr();
+
+    let cfg = UserspaceSctpConfig {
+        heartbeat_interval: Duration::from_millis(40),
+        max_heartbeat_missed: 2,
+        rto_initial: Duration::from_millis(50),
+        rto_min: Duration::from_millis(30),
+        rto_max: Duration::from_millis(150),
+        ..UserspaceSctpConfig::default()
+    };
+
+    let listener = UserspaceSctpListener::bind(server_carrier, cfg.clone())
+        .expect("bind UserspaceSctpListener");
+
+    // Client #1 connects, sends one message, then abruptly drops its UDP socket (no SHUTDOWN).
+    let client1_carrier: Arc<dyn IpPacketCarrier> = Arc::new(
+        UdpEncapCarrier::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind client1 UdpEncapCarrier"),
+    );
+    let (c1_res, s1_res) = tokio::join!(
+        UserspaceSctpClient::connect(client1_carrier, server_addr, cfg.clone()),
+        listener.accept_typed()
+    );
+    let client1 = c1_res.expect("client1 handshake");
+    let server1 = s1_res.expect("server accept client1");
+
+    client1
+        .send(SctpMessage::s1ap(0, Bytes::from_static(b"hello-before-crash")))
+        .await
+        .expect("client1 send");
+    let rx1 = server1.recv().await.expect("server recv client1");
+    assert_eq!(rx1.payload, Bytes::from_static(b"hello-before-crash"));
+
+    // Brutally drop client1 without SHUTDOWN -> server heartbeats hit a closed UDP port,
+    // which triggers ICMP Port Unreachable / Windows WSAECONNRESET (10054) on the server socket.
+    drop(client1);
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    drop(server1);
+
+    // Client #2 must still connect cleanly to the SAME listener and exchange S1AP payloads!
+    let client2_carrier: Arc<dyn IpPacketCarrier> = Arc::new(
+        UdpEncapCarrier::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind client2 UdpEncapCarrier"),
+    );
+    let (c2_res, s2_res) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            UserspaceSctpClient::connect(client2_carrier, server_addr, cfg)
+        ),
+        tokio::time::timeout(Duration::from_secs(3), listener.accept_typed())
+    );
+    let client2 = c2_res
+        .expect("client2 connect did not time out")
+        .expect("client2 handshake succeeded after client1 abrupt drop");
+    let server2 = s2_res
+        .expect("server accept did not time out")
+        .expect("server listener remained alive after client1 abrupt drop");
+
+    client2
+        .send(SctpMessage::s1ap(0, Bytes::from_static(b"hello-after-recovery")))
+        .await
+        .expect("client2 send");
+    let rx2 = server2.recv().await.expect("server recv client2");
+    assert_eq!(rx2.payload, Bytes::from_static(b"hello-after-recovery"));
+
+    client2.shutdown().await.expect("client2 graceful shutdown");
+}

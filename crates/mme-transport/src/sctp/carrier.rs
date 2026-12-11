@@ -246,8 +246,75 @@ impl UdpEncapCarrier {
 
     /// Wraps an already-bound `tokio::net::UdpSocket`.
     pub fn from_socket(socket: UdpSocket) -> Result<Self, TransportError> {
+        #[cfg(windows)]
+        disable_windows_udp_connreset(&socket);
+
         let local_addr = socket.local_addr()?;
         Ok(Self { socket, local_addr })
+    }
+}
+
+/// Returns `true` for per-peer/transient datagram socket errors that MUST NOT terminate a
+/// long-running UDP/raw-socket receive loop (notably Windows `WSAECONNRESET = 10054` triggered
+/// when a remote peer closes its UDP port and triggers ICMP Port Unreachable, or `WSAEMSGSIZE = 10040`).
+fn is_transient_datagram_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+    ) || matches!(err.raw_os_error(), Some(10054 | 10040))
+}
+
+/// Disables `SIO_UDP_CONNRESET` on a Windows UDP socket so ICMP Port Unreachable responses
+/// from disconnected peers do not poison subsequent `recv_from` calls with `WSAECONNRESET`.
+#[cfg(windows)]
+fn disable_windows_udp_connreset(socket: &UdpSocket) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, SOCKET};
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            s: SOCKET,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *const c_void,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut c_void,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+            lp_completion_routine: *const c_void,
+        ) -> i32;
+    }
+
+    let raw = socket.as_raw_socket() as SOCKET;
+    let enable: u32 = 0; // FALSE
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: `raw` is a live Winsock UDP socket handle owned by `socket`; `enable` and
+    // `bytes_returned` are valid stack-allocated `u32` buffers matching `SIO_UDP_CONNRESET`.
+    let rc = unsafe {
+        WSAIoctl(
+            raw,
+            SIO_UDP_CONNRESET,
+            (&enable as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        tracing::debug!(
+            rc,
+            "WSAIoctl(SIO_UDP_CONNRESET=FALSE) returned non-zero; relying on recv_from error filter"
+        );
     }
 }
 
@@ -260,9 +327,23 @@ impl IpPacketCarrier for UdpEncapCarrier {
 
     async fn recv_from(&self) -> Result<(SocketAddr, Bytes), TransportError> {
         let mut buf = vec![0u8; MAX_PACKET_BUF_SIZE];
-        let (n, peer) = self.socket.recv_from(&mut buf).await?;
-        buf.truncate(n);
-        Ok((peer, Bytes::from(buf)))
+        loop {
+            match self.socket.recv_from(&mut buf).await {
+                Ok((n, peer)) => {
+                    buf.truncate(n);
+                    return Ok((peer, Bytes::from(buf)));
+                }
+                Err(err) if is_transient_datagram_error(&err) => {
+                    tracing::debug!(
+                        local = %self.local_addr,
+                        error = %err,
+                        "ignoring transient UDP recv_from error on UdpEncapCarrier"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(TransportError::Io(err)),
+            }
+        }
     }
 
     fn local_addr(&self) -> SocketAddr {
@@ -433,7 +514,7 @@ impl IpPacketCarrier for RawSocketCarrier {
 
         loop {
             let socket = Arc::clone(&self.socket);
-            let raw_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, TransportError> {
+            let recv_res = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
                 let mut buf = vec![MaybeUninit::<u8>::uninit(); MAX_PACKET_BUF_SIZE];
                 let (n, _addr) = socket.recv_from(&mut buf)?;
                 // SAFETY: `socket2::Socket::recv_from` initializes the first `n` bytes of `buf`.
@@ -444,7 +525,20 @@ impl IpPacketCarrier for RawSocketCarrier {
                 Ok(out)
             })
             .await
-            .map_err(|err| TransportError::Io(std::io::Error::other(err.to_string())))??;
+            .map_err(|err| TransportError::Io(std::io::Error::other(err.to_string())))?;
+
+            let raw_bytes = match recv_res {
+                Ok(bytes) => bytes,
+                Err(err) if is_transient_datagram_error(&err) => {
+                    tracing::debug!(
+                        local = %self.local_addr,
+                        error = %err,
+                        "ignoring transient raw-socket recv_from error"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(TransportError::Io(err)),
+            };
 
             let (src_ip, sctp_slice) = match strip_ipv4_header(&raw_bytes) {
                 Ok(parsed) => parsed,

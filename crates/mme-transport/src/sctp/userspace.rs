@@ -1473,9 +1473,17 @@ async fn run_server_demux(
     loop {
         let (peer_addr, raw) = match carrier.recv_from().await {
             Ok(pkt) => pkt,
-            Err(err) => {
-                debug!(error = %err, "userspace SCTP server carrier recv loop ended");
+            Err(err @ (TransportError::ChannelClosed | TransportError::AssociationClosed)) => {
+                debug!(error = %err, "userspace SCTP server carrier closed; stopping demux");
                 break;
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "transient error in userspace SCTP server carrier recv; keeping listener alive"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
             }
         };
 
@@ -1751,7 +1759,12 @@ impl UserspaceSctpClient {
             loop {
                 let (src, raw) = match pump_carrier.recv_from().await {
                     Ok(item) => item,
-                    Err(_) => break,
+                    Err(TransportError::ChannelClosed | TransportError::AssociationClosed) => break,
+                    Err(err) => {
+                        warn!(peer = %peer_addr, error = %err, "transient client carrier recv error; continuing");
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        continue;
+                    }
                 };
                 if src != peer_addr {
                     continue;
