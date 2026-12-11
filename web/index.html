@@ -78,7 +78,7 @@
                     <th>State</th>
                     <th>TACs</th>
                     <th>UEs</th>
-                    <th>Action</th>
+                    <th>Actions</th>
                   </tr>
                 </thead>
                 <tbody id="enbs-tbody">
@@ -115,7 +115,15 @@
         <div class="card">
           <div class="card-header">
             <h2>Active UE Contexts &amp; Bearers</h2>
-            <span class="badge badge-neutral" id="ue-count-badge">0</span>
+            <div class="header-tools">
+              <label for="ue-bearer-qci" style="font-size:11px;color:var(--text-muted)">Dedicated Bearer QCI:</label>
+              <select id="ue-bearer-qci" class="input-sm" style="width:auto">
+                <option value="1">QCI 1 (VoLTE Voice GBR)</option>
+                <option value="5">QCI 5 (IMS Signaling)</option>
+                <option value="9">QCI 9 (Default Internet)</option>
+              </select>
+              <span class="badge badge-neutral" id="ue-count-badge">0</span>
+            </div>
           </div>
           <div class="table-wrap">
             <table>
@@ -353,11 +361,12 @@
                   <th>OOO / Dup</th>
                   <th>Avg RTT</th>
                   <th>EN-DC Switches</th>
+                  <th>Live Rate (Mbps)</th>
                   <th>Action</th>
                 </tr>
               </thead>
               <tbody id="flows-tbody">
-                <tr><td colspan="10" class="empty">No active traffic flows</td></tr>
+                <tr><td colspan="11" class="empty">No active traffic flows</td></tr>
               </tbody>
             </table>
           </div>

@@ -46,6 +46,42 @@
 3. **TSHARK-ADVERSARIAL-AUDIT（Wireshark 5.0.0）**：首轮 **`FAIL`**（抓出 3 个自编自解无法发现的真缺陷：`mme-nas` `RestrictDCNR` 编在 `0x01` 而非 `0x20`、`mme-transport` RFC 4960 §3.2.1 尾 TLV 填充计入 Chunk Length、`mme-core` 未接 S1-U PCAP 镜像）→ 全部定点修复并加入回归单测，复跑 **352/352 PASS**！
 4. **FINAL-FULLSTACK-AUDIT**：首轮 **`FAIL`**（跨语言真联调抓出 `stop_pcap_session` 缺 `id`/`active` 字段及 `test_07`/`fault_presets.yaml` 整数 Cause 枚举名不匹配）→ 全部修复复检 **`PASS`**（0 CRITICAL, 0 HIGH）。
 
+---
+
+## 5. Phase 2 交付完成（M2.5 功能补齐 + Windows 实网接入层 + M5 软件部分）
+
+> 2026-12-11 状态：**步骤 1 / 2 / 3 已全部完成并通过独立对抗验收（`PHASE2-FINAL-AUDIT: PASS`）**，仅余步骤 4（实验室真基站硬件联调与 24 小时实网烤机）。
+
+### 最终验收数据汇总（Phase 2）
+| 维度 | 验证方式 | 实测结果 |
+| :--- | :--- | :--- |
+| **Rust 全 Workspace（12 Crate / 27 测试集）** | `cargo test --workspace` + `clippy -D warnings` | **228 passed / 0 failed**，**0 clippy warnings**，71 生产文件 **0 `.unwrap()`/`panic!()`** |
+| **Wireshark `tshark 5.0.0` 全流程验真** | `mme-sim dump-tshark-matrix` + `tshark_cross_verify.py` | **325/325 PASS, 0 FAIL**（覆盖**全部 52 项 S1AP PDU** 59 条 + 29 NAS + 8 GTP-U + 13 SCTP + 18 Golden + 195 三接口 PCAPNG + 3 MCP） |
+| **Windows 实机 Npcap & Wintun** | `mme-sim list-adapters --json` + `winnet_tests` | 动态加载 **Npcap 1.89** 枚举 **10 块真实网卡**（含 Killer E5000B 5GbE）；完整纯 Rust Ethernet II / 802.1Q VLAN / ARP Responder / IPv4 SCTP；Wintun C API + IP Helper API 落地 |
+| **Windows Release 高吞吐灌包基准** | `cargo run --release -p mme-gtpu --example gtpu_bench` | CBR 1.0 Gbps：**1.000 Gbps（+0.00% 误差）**；单流 MaxRate：**5.642 Gbps**；4 隧道聚合：**8.854 Gbps**（100% 收包校验通过） |
+| **M5 规模压测与零泄漏** | `cargo test -p mme-cli --test load_scale` | **32 eNB / 2,048 UE** 真实 Milenage+EEA2/EIA2 接入 **350 ms（5,849 CAPS）**、去附着 **198 ms（10,292 CAPS）**，结束后 **IP=0 / 隧道=0 零泄漏** |
+| **6-Crate 模糊测试（`proptest`）** | `fuzz_{common,s1ap,nas,gtpu,sctp,pcap}` | **51 套测试**（压力跑 102,000 样本）**0 panic / 0 溢出 / 0 往返错误** |
+| **跨语言实测 Phase 2 REST API** | Python `MmeClient` ↔ 运行态 `mme-sim.exe` | 专有承载 CRUD、ContextMod、ConfigUpdate、Overload、Disconnect/Abort、`PATCH traffic/flows` 实时调速 **全部 HTTP 200 OK** |
+
+### 下一步唯一剩余阶段：步骤 4（真基站硬件联调）
+待用户提供实验室真基站（4G eNB / 5G NSA MeNB+SgNB）组网信息后，以管理员权限在 Windows 上通过 `--sctp-backend npcap --npcap-iface <Killer 5GbE> --virtual-ip <MME虚拟IP>` 直连真基站执行 `autotest` 实网回归与 24 小时烤机。
+
+---
+
+### 分波完成记录（全部 DONE）
+
+| Wave | 任务 ID | 文件所有权 | 交付目标 |
+| :---: | :--- | :--- | :--- |
+| A | **P2-S1AP** | `crates/mme-s1ap/**` | 补齐 E-RAB Setup/Modify/Release(+Indication)、S1 切换全套（HandoverRequired/Command/PreparationFailure/Request/RequestAck/Failure/Notify/Cancel/CancelAck、eNB/MME StatusTransfer）、UEContextModification、eNB/MME ConfigurationUpdate(+Ack/Failure)、NASNonDeliveryIndication、Overload Start/Stop、SecondaryRATDataUsageReport；全部经 `tshark 5.0.0` 验真 |
+| A | **P2-WINNET** | `crates/mme-transport/**`（除 `tests/fuzz_*.rs`） | Windows Npcap L2 载体（动态加载 `wpcap.dll`、虚拟业务 IP + ARP 应答、IPv4/VLAN 封装）、Wintun 真实网卡（动态加载 `wintun.dll`）、Raw Socket 加固；真机测试环境变量门控 |
+| A | **P2-PERF** | `crates/mme-gtpu/**`（除 `tests/fuzz_*.rs`） | Windows 高精度 Pacing（`timeBeginPeriod` + QPC 混合自旋）、多 Worker TX、零分配批量发送、`update_flow_rate` 运行时调速、release 模式吞吐基准 `examples/gtpu_bench.rs`（目标本机 ≥1 Gbps） |
+| A | **P2-FUZZ** | `crates/*/tests/fuzz_*.rs` | `proptest` 覆盖 S1AP/NAS/GTP-U/SCTP/PCAPNG/common 全部解码入口：任意字节零 panic + 编解码往返性质；只报告缺陷不越界修复 |
+| B | **P2-CORE** | `crates/mme-core/**`、`crates/mme-nas/**` | 专有承载全流程、S1 切换 MME 侧编排（NH/NCC、隧道切换、End Marker、释放源侧）、UEContextModification、ConfigUpdate、NAS Non-Delivery、Overload、SecondaryRAT 记录 |
+| B | **P2-SIMENB** | `crates/mme-sim-enb/**`、`crates/mme-cli/tests/e2e_phase2.rs` | 虚拟基站支持上述全部新流程（含双 eNB S1 切换）+ 跨 Crate E2E |
+| C | **P2-API-CLI** | `crates/mme-api/**`、`crates/mme-cli/src/**`、`web/**`、`autotest/**` | 补齐 bearers / disconnect / PATCH flows 路由、health `sctp_backend` 修正、`--sctp-backend npcap` 与 `--tun` 接线、`dump-tshark-matrix` 扩展新流程 |
+| C | **P2-LOAD** | `crates/mme-cli/tests/load_scale.rs` | 32 eNB / 2000+ UE 并发接入/释放压测 + 内存/连接泄漏检查 |
+| C | **P2-VERIFY** | 只读 | `tshark 5.0.0` 全量矩阵 + 全栈对抗验收 |
+
 ### 留待实网硬件联调阶段（Phase 2 / M5）跟进的非阻塞增强项
 - `crates/mme-api/src/routes.rs` 按需补齐实验室可选路由：`PATCH /api/v1/traffic/flows/:flow_id`、`POST/DELETE /api/v1/ues/:imsi/bearers`、`POST /api/v1/enbs/:enb_id/disconnect`。
 - `crates/mme-cli/src/main.rs` `--sctp-backend udp-encap` 同步更新 `GET /api/v1/health` 返回的 `sctp_backend` 字符串。

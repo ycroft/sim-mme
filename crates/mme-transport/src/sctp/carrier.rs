@@ -12,7 +12,7 @@
 //!   and optional Linux `lksctp` backend.
 
 use std::mem::MaybeUninit;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -27,6 +27,10 @@ use tracing::{debug, trace};
 
 use crate::error::TransportError;
 use crate::sctp::SCTP_IP_PROTOCOL;
+
+pub use crate::sctp::npcap::{
+    list_npcap_adapters, npcap_version, NpcapAdapterInfo, NpcapCarrier, NpcapCarrierConfig,
+};
 
 /// Maximum IPv4/UDP datagram buffer size for carrier RX.
 const MAX_PACKET_BUF_SIZE: usize = 65_535;
@@ -321,6 +325,47 @@ pub fn strip_ipv4_header(raw: &[u8]) -> Result<(Ipv4Addr, &[u8]), TransportError
     Ok((src_ip, payload))
 }
 
+/// Returns the exact elevated PowerShell `New-NetFirewallRule` command needed on Windows
+/// when using [`RawSocketCarrier`] with a host-bound IPv4 address.
+///
+/// Windows lacks a native kernel SCTP stack (`IPPROTO_SCTP = 132`) and automatically transmits
+/// `ICMPv4 Type=3 Code=2 (Protocol Unreachable)` in response to inbound eNodeB SCTP `INIT`
+/// packets unless blocked by this outbound firewall rule (or avoided altogether via
+/// [`NpcapCarrier`] with a dedicated virtual IP).
+pub fn windows_icmp_firewall_hint(local_ip: Ipv4Addr) -> String {
+    format!(
+        "New-NetFirewallRule -DisplayName \"MME-Sim Block ICMPv4 Protocol Unreachable (SCTP)\" \
+         -Direction Outbound -Protocol ICMPv4 -IcmpType \"3:2\" -LocalAddress {local_ip} -Action Block"
+    )
+}
+
+/// Maps raw-socket `PermissionDenied` / `WSAEACCES` errors into actionable platform guidance.
+fn enrich_raw_socket_error(err: std::io::Error, bind_addr: SocketAddrV4) -> TransportError {
+    let is_perm_denied = err.kind() == std::io::ErrorKind::PermissionDenied
+        || err.raw_os_error() == Some(10013); // WSAEACCES on Windows
+    if is_perm_denied {
+        let hint = windows_icmp_firewall_hint(*bind_addr.ip());
+        let guidance = if cfg!(windows) {
+            format!(
+                "IPPROTO_SCTP (132) raw socket on {bind_addr} denied ({err}). \
+                 Run as Administrator AND block outbound Windows ICMPv4 Protocol Unreachable with:\n  {hint}\n\
+                 Alternatively, use NpcapCarrier (recommended L2 virtual-IP carrier) or UdpEncapCarrier (unprivileged)."
+            )
+        } else {
+            format!(
+                "IPPROTO_SCTP (132) raw socket on {bind_addr} denied ({err}). \
+                 Grant CAP_NET_RAW / root privileges (or use UdpEncapCarrier / Linux lksctp)."
+            )
+        };
+        TransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            guidance,
+        ))
+    } else {
+        TransportError::Io(err)
+    }
+}
+
 /// Real `IPPROTO_SCTP (132)` IPv4 raw socket carrier via `socket2`.
 ///
 /// Ready for direct S1-MME interoperability with real eNodeBs on Linux (`CAP_NET_RAW`/root)
@@ -341,11 +386,16 @@ impl RawSocketCarrier {
             Domain::IPV4,
             Type::RAW,
             Some(Protocol::from(SCTP_IP_PROTOCOL)),
-        )?;
-        socket.set_reuse_address(true)?;
+        )
+        .map_err(|err| enrich_raw_socket_error(err, bind_addr))?;
+        socket
+            .set_reuse_address(true)
+            .map_err(|err| enrich_raw_socket_error(err, bind_addr))?;
 
         let os_bind = SocketAddrV4::new(*bind_addr.ip(), 0);
-        socket.bind(&SockAddr::from(os_bind))?;
+        socket
+            .bind(&SockAddr::from(os_bind))
+            .map_err(|err| enrich_raw_socket_error(err, bind_addr))?;
 
         Ok(Self {
             socket: Arc::new(socket),
@@ -425,89 +475,8 @@ impl IpPacketCarrier for RawSocketCarrier {
 }
 
 // ============================================================================
-// 4. Windows L2 Npcap Virtual-IP Carrier Hook & TransportBackend Adapter
+// 4. TransportBackend Selector (Adapts `mme-common::S1MmeConfig`)
 // ============================================================================
-
-/// Configuration for the Windows L2 Npcap virtual-IP SCTP carrier.
-///
-/// Using an independent virtual IP on the physical NIC via Npcap L2 framing + ARP responder
-/// prevents the Windows OS TCP/IP stack from emitting `ICMP Protocol Unreachable (Type 3, Code 2)`
-/// when a real eNodeB sends bare `IPPROTO_SCTP (132)` `INIT` packets.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NpcapCarrierConfig {
-    /// Physical NIC device identifier (e.g., `\Device\NPF_{GUID}` or friendly adapter name).
-    pub interface_name: String,
-    /// Dedicated virtual MME IP address not bound to the Windows OS IP stack.
-    pub virtual_ip: IpAddr,
-    /// Optional subnet mask for ARP / next-hop resolution.
-    pub subnet_mask: Option<Ipv4Addr>,
-    /// Optional default gateway IPv4 address for off-subnet eNodeBs.
-    pub gateway: Option<Ipv4Addr>,
-    /// Optional IEEE 802.1Q VLAN tag (`1..=4094`).
-    pub vlan_id: Option<u16>,
-    /// Optional virtual MAC address (defaults to locally administered MAC derived from virtual IP).
-    pub local_mac: Option<[u8; 6]>,
-    /// Local SCTP port (typically `36412`).
-    pub local_port: u16,
-}
-
-impl NpcapCarrierConfig {
-    /// Validates Npcap virtual-IP carrier configuration parameters.
-    pub fn validate(&self) -> Result<(), TransportError> {
-        if self.interface_name.trim().is_empty() {
-            return Err(TransportError::InvalidConfig(
-                "npcap interface_name cannot be empty".to_string(),
-            ));
-        }
-        if !self.virtual_ip.is_ipv4() {
-            return Err(TransportError::InvalidConfig(
-                "npcap virtual_ip currently requires an IPv4 address".to_string(),
-            ));
-        }
-        if let Some(vlan) = self.vlan_id {
-            if vlan == 0 || vlan > 4094 {
-                return Err(TransportError::InvalidConfig(format!(
-                    "invalid IEEE 802.1Q vlan_id {vlan}: expected 1..=4094"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Returns the logical local `SocketAddr` advertised by this Npcap virtual endpoint.
-    pub fn local_socket_addr(&self) -> SocketAddr {
-        SocketAddr::new(self.virtual_ip, self.local_port)
-    }
-}
-
-/// Placeholder adapter for the optional Windows Npcap L2 virtual-IP carrier.
-///
-/// Validates [`NpcapCarrierConfig`] and documents the runtime DLL (`wpcap.dll`) boundary
-/// without imposing compile-time Npcap SDK dependencies on Windows or Linux builds.
-#[derive(Debug)]
-pub struct NpcapCarrier {
-    config: NpcapCarrierConfig,
-}
-
-impl NpcapCarrier {
-    /// Validates configuration and checks runtime Npcap availability.
-    pub fn open(config: NpcapCarrierConfig) -> Result<Self, TransportError> {
-        config.validate()?;
-        Err(TransportError::UnsupportedBackend {
-            backend: "userspace_npcap".to_string(),
-            reason: format!(
-                "Npcap L2 virtual-IP carrier hook for '{}' ({}) requires runtime wpcap.dll integration; use UdpEncapCarrier, RawSocketCarrier, or MemoryCarrier",
-                config.interface_name,
-                config.local_socket_addr()
-            ),
-        })
-    }
-
-    /// Returns the validated configuration.
-    pub fn config(&self) -> &NpcapCarrierConfig {
-        &self.config
-    }
-}
 
 /// Resolved cross-platform SCTP transport backend selector.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -539,15 +508,8 @@ impl TransportBackend {
                     )
                 })?;
                 let virtual_ip = cfg.virtual_ip.unwrap_or(cfg.bind_addr);
-                let npcap_cfg = NpcapCarrierConfig {
-                    interface_name,
-                    virtual_ip,
-                    subnet_mask: None,
-                    gateway: None,
-                    vlan_id: cfg.vlan_id,
-                    local_mac: None,
-                    local_port: cfg.port,
-                };
+                let mut npcap_cfg = NpcapCarrierConfig::new(interface_name, virtual_ip, cfg.port);
+                npcap_cfg.vlan_id = cfg.vlan_id;
                 npcap_cfg.validate()?;
                 Ok(Self::UserspaceNpcap(npcap_cfg))
             }
@@ -618,15 +580,13 @@ mod tests {
 
     #[test]
     fn npcap_config_validation() {
-        let valid = NpcapCarrierConfig {
-            interface_name: "\\Device\\NPF_{1234}".to_string(),
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 50, 10)),
-            subnet_mask: Some(Ipv4Addr::new(255, 255, 255, 0)),
-            gateway: None,
-            vlan_id: Some(100),
-            local_mac: None,
-            local_port: 36412,
-        };
+        let mut valid = NpcapCarrierConfig::new(
+            "\\Device\\NPF_{1234}",
+            std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 50, 10)),
+            36412,
+        );
+        valid.subnet_mask = Some(Ipv4Addr::new(255, 255, 255, 0));
+        valid.vlan_id = Some(100);
         assert!(valid.validate().is_ok());
 
         let bad_vlan = NpcapCarrierConfig {

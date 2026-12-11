@@ -10,7 +10,7 @@ use mme_common::{
 use mme_nas::{
     EpsAttachType, NasSecurityState, UeAdditionalSecurityCapability, UeNetworkCapability,
 };
-use mme_s1ap::{EutranCgi, GlobalEnbId, S1apPdu};
+use mme_s1ap::{EutranCgi, GlobalEnbId, HandoverType, S1apPdu};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -39,8 +39,10 @@ pub enum OutboundSctpCmd {
         plain_nas_for_pcap: Option<(Vec<u8>, String)>,
         summary: Option<String>,
     },
+    /// Gracefully terminate the SCTP association via `SHUTDOWN`.
+    Shutdown,
     /// Immediately terminate the SCTP association with an `ABORT` chunk.
-    Abort { cause: Option<Bytes> },
+    Abort(Option<Bytes>),
 }
 
 /// Serializable status snapshot of a connected or historical eNB association.
@@ -126,6 +128,33 @@ pub struct BearerContext {
     pub dl_teid: Option<Teid>,
     /// `true` once EN-DC Option 3x (`E-RABModificationIndication`) has switched DL traffic to SgNB.
     pub is_endc_sgnb: bool,
+    /// Optional Guaranteed Bit Rate (DL, bps) for GBR bearers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gbr_dl: Option<u64>,
+    /// Optional Guaranteed Bit Rate (UL, bps) for GBR bearers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gbr_ul: Option<u64>,
+    /// Optional Maximum Bit Rate (DL, bps) for GBR bearers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mbr_dl: Option<u64>,
+    /// Optional Maximum Bit Rate (UL, bps) for GBR bearers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mbr_ul: Option<u64>,
+}
+
+/// Pending Dual-eNB S1 Handover preparation/execution state held on a [`UeContext`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingHandover {
+    pub source_enb_id: String,
+    pub source_enb_ue_s1ap_id: EnbUeS1apId,
+    pub source_stream_id: u16,
+    pub target_enb_id: String,
+    pub target_enb_ue_s1ap_id: Option<EnbUeS1apId>,
+    pub target_stream_id: u16,
+    pub admitted_bearers: Vec<(Ebi, SocketAddr, Teid)>,
+    pub handover_type: HandoverType,
+    pub next_nh: [u8; 32],
+    pub next_ncc: u8,
 }
 
 /// Pending EPS AKA authentication and attach procedure parameters held until `SecurityModeComplete`.
@@ -165,6 +194,9 @@ pub struct UeContext {
     pub last_ecgi: Option<EutranCgi>,
     pub bearers: Vec<BearerContext>,
     pub pending_auth: Option<PendingAuth>,
+    pub pending_handover: Option<PendingHandover>,
+    pub secondary_rat_usage_ul: u64,
+    pub secondary_rat_usage_dl: u64,
     pub detach_pending_release: bool,
 }
 
@@ -186,6 +218,8 @@ impl UeContext {
             dcnr_capable: self.dcnr_capable,
             ncc: self.ncc,
             bearers: self.bearers.clone(),
+            secondary_rat_usage_ul: self.secondary_rat_usage_ul,
+            secondary_rat_usage_dl: self.secondary_rat_usage_dl,
         }
     }
 }
@@ -212,4 +246,8 @@ pub struct UeSummary {
     pub dcnr_capable: bool,
     pub ncc: u8,
     pub bearers: Vec<BearerContext>,
+    #[serde(default)]
+    pub secondary_rat_usage_ul: u64,
+    #[serde(default)]
+    pub secondary_rat_usage_dl: u64,
 }

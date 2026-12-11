@@ -2476,6 +2476,1058 @@ impl CriticalityDiagnostics {
     }
 }
 
+/// `E-RABToBeSetupItemBearerSUReq` (`id=17` inside `id=16`, TS 36.413 §9.1.3.1).
+///
+/// Note: unlike `E-RABToBeSetupItemCtxtSUReq`, `nAS-PDU` is **mandatory** in this IE.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ERabToBeSetupItemBearerSuReq {
+    pub e_rab_id: u8,
+    pub qos: ERabLevelQosParameters,
+    pub transport_layer_address: TransportLayerAddress,
+    pub gtp_teid: GtpTeid,
+    pub nas_pdu: NasPdu,
+}
+
+impl ERabToBeSetupItemBearerSuReq {
+    pub(crate) fn encode(&self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_bit(false); // ext
+        w.write_bit(false); // opt iE-Extensions
+        write_e_rab_id(w, self.e_rab_id)?;
+        self.qos.encode(w)?;
+        self.transport_layer_address.encode(w)?;
+        self.gtp_teid.encode(w)?;
+        w.write_octet_string(&self.nas_pdu.0, None, None, false)
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        let ext = r.read_bit()?;
+        let has_ie_ext = r.read_bit()?;
+        let e_rab_id = read_e_rab_id(r)?;
+        let qos = ERabLevelQosParameters::decode(r)?;
+        let transport_layer_address = TransportLayerAddress::decode(r)?;
+        let gtp_teid = GtpTeid::decode(r)?;
+        let nas_pdu = NasPdu(Bytes::from(r.read_octet_string(None, None, false)?));
+        if has_ie_ext {
+            skip_protocol_extension_container(r)?;
+        }
+        if ext {
+            r.skip_extension_additions()?;
+        }
+        Ok(Self {
+            e_rab_id,
+            qos,
+            transport_layer_address,
+            gtp_teid,
+            nas_pdu,
+        })
+    }
+}
+
+/// `E-RABSetupItemBearerSURes` (`id=39` inside `id=28`, TS 36.413 §9.1.3.2).
+pub type ERabSetupItemBearerSuRes = ERabSetupItemCtxtSuRes;
+
+/// `E-RABToBeModifiedItemBearerModReq` (`id=36` inside `id=30`, TS 36.413 §9.1.3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ERabToBeModifiedItemBearerModReq {
+    pub e_rab_id: u8,
+    pub qos: ERabLevelQosParameters,
+    pub nas_pdu: NasPdu,
+}
+
+impl ERabToBeModifiedItemBearerModReq {
+    pub(crate) fn encode(&self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_bit(false); // ext
+        w.write_bit(false); // opt iE-Extensions
+        write_e_rab_id(w, self.e_rab_id)?;
+        self.qos.encode(w)?;
+        w.write_octet_string(&self.nas_pdu.0, None, None, false)
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        let ext = r.read_bit()?;
+        let has_ie_ext = r.read_bit()?;
+        let e_rab_id = read_e_rab_id(r)?;
+        let qos = ERabLevelQosParameters::decode(r)?;
+        let nas_pdu = NasPdu(Bytes::from(r.read_octet_string(None, None, false)?));
+        if has_ie_ext {
+            skip_protocol_extension_container(r)?;
+        }
+        if ext {
+            r.skip_extension_additions()?;
+        }
+        Ok(Self {
+            e_rab_id,
+            qos,
+            nas_pdu,
+        })
+    }
+}
+
+/// `E-RABModifyItemBearerModRes` (`id=37` inside `id=31`, TS 36.413 §9.1.3.4).
+pub type ERabModifyItemBearerModRes = ERabModifyItemBearerModConf;
+
+/// `E-RABReleaseItemBearerRelComp` (`id=15` inside `id=69`, TS 36.413 §9.1.3.6).
+pub type ERabReleaseItemBearerRelComp = ERabModifyItemBearerModConf;
+
+/// `HandoverType` IE (`id=1`, TS 36.413 §9.2.1.13, 5 roots + Rel-15 extensions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HandoverType {
+    IntraLte,
+    LteToUtran,
+    LteToGeran,
+    UtranToLte,
+    GeranToLte,
+    EpsTo5gs,
+    FiveGsToEps,
+    Unknown(u32),
+}
+
+impl HandoverType {
+    pub const ROOT_COUNT: u32 = 5;
+
+    pub const fn to_index(self) -> u32 {
+        match self {
+            Self::IntraLte => 0,
+            Self::LteToUtran => 1,
+            Self::LteToGeran => 2,
+            Self::UtranToLte => 3,
+            Self::GeranToLte => 4,
+            Self::EpsTo5gs => 5,
+            Self::FiveGsToEps => 6,
+            Self::Unknown(v) => v,
+        }
+    }
+
+    pub const fn from_index(idx: u32) -> Self {
+        match idx {
+            0 => Self::IntraLte,
+            1 => Self::LteToUtran,
+            2 => Self::LteToGeran,
+            3 => Self::UtranToLte,
+            4 => Self::GeranToLte,
+            5 => Self::EpsTo5gs,
+            6 => Self::FiveGsToEps,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub(crate) fn encode(self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_enumerated(self.to_index(), Self::ROOT_COUNT, true)
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        Ok(Self::from_index(r.read_enumerated(Self::ROOT_COUNT, true)?))
+    }
+}
+
+/// `TargeteNB-ID` inside `TargetID` (TS 36.413 §9.2.1.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TargetEnbId {
+    pub global_enb_id: GlobalEnbId,
+    pub selected_tai: Tai,
+}
+
+impl TargetEnbId {
+    pub(crate) fn encode(&self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_bit(false); // ext
+        w.write_bit(false); // opt iE-Extensions
+        self.global_enb_id.encode(w)?;
+        encode_tai(w, &self.selected_tai)
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        let ext = r.read_bit()?;
+        let has_ie_ext = r.read_bit()?;
+        let global_enb_id = GlobalEnbId::decode(r)?;
+        let selected_tai = decode_tai(r)?;
+        if has_ie_ext {
+            skip_protocol_extension_container(r)?;
+        }
+        if ext {
+            r.skip_extension_additions()?;
+        }
+        Ok(Self {
+            global_enb_id,
+            selected_tai,
+        })
+    }
+}
+
+/// `TargetRNC-ID` inside `TargetID` (TS 36.413 §9.2.1.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TargetRncId {
+    pub plmn: PlmnId,
+    pub lac: u16,
+    pub rac: Option<u8>,
+    pub rnc_id: u16,
+    pub extended_rnc_id: Option<u16>,
+}
+
+impl TargetRncId {
+    pub(crate) fn encode(&self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_bit(false); // ext
+        w.write_bit(self.rac.is_some());
+        w.write_bit(self.extended_rnc_id.is_some());
+        w.write_bit(false); // opt iE-Extensions
+        // LAI
+        w.write_bit(false); // LAI ext
+        w.write_bit(false); // LAI opt iE-Extensions
+        write_plmn(w, self.plmn)?;
+        write_tac(w, self.lac)?;
+        if let Some(rac) = self.rac {
+            w.write_octet_string(&[rac], Some(1), Some(1), false)?;
+        }
+        w.write_constrained_int(u64::from(self.rnc_id), 0, 4095)?;
+        if let Some(ext_rnc) = self.extended_rnc_id {
+            w.write_constrained_int(u64::from(ext_rnc), 4096, 65_535)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        let ext = r.read_bit()?;
+        let has_rac = r.read_bit()?;
+        let has_ext_rnc = r.read_bit()?;
+        let has_ie_ext = r.read_bit()?;
+        // LAI
+        let lai_ext = r.read_bit()?;
+        let lai_ie_ext = r.read_bit()?;
+        let plmn = read_plmn(r)?;
+        let lac = read_tac(r)?;
+        if lai_ie_ext {
+            skip_protocol_extension_container(r)?;
+        }
+        if lai_ext {
+            r.skip_extension_additions()?;
+        }
+        let rac = if has_rac {
+            Some(r.read_octet_string(Some(1), Some(1), false)?[0])
+        } else {
+            None
+        };
+        let rnc_id = r.read_constrained_int(0, 4095)? as u16;
+        let extended_rnc_id = if has_ext_rnc {
+            Some(r.read_constrained_int(4096, 65_535)? as u16)
+        } else {
+            None
+        };
+        if has_ie_ext {
+            skip_protocol_extension_container(r)?;
+        }
+        if ext {
+            r.skip_extension_additions()?;
+        }
+        Ok(Self {
+            plmn,
+            lac,
+            rac,
+            rnc_id,
+            extended_rnc_id,
+        })
+    }
+}
+
+/// `CGI` (GERAN Cell Global Identification) inside `TargetID` (TS 36.413 §9.2.1.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Cgi {
+    pub plmn: PlmnId,
+    pub lac: u16,
+    pub ci: u16,
+    pub rac: Option<u8>,
+}
+
+impl Cgi {
+    pub(crate) fn encode(&self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_bit(false); // ext
+        w.write_bit(self.rac.is_some());
+        w.write_bit(false); // opt iE-Extensions
+        write_plmn(w, self.plmn)?;
+        write_tac(w, self.lac)?;
+        write_tac(w, self.ci)?;
+        if let Some(rac) = self.rac {
+            w.write_octet_string(&[rac], Some(1), Some(1), false)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        let ext = r.read_bit()?;
+        let has_rac = r.read_bit()?;
+        let has_ie_ext = r.read_bit()?;
+        let plmn = read_plmn(r)?;
+        let lac = read_tac(r)?;
+        let ci = read_tac(r)?;
+        let rac = if has_rac {
+            Some(r.read_octet_string(Some(1), Some(1), false)?[0])
+        } else {
+            None
+        };
+        if has_ie_ext {
+            skip_protocol_extension_container(r)?;
+        }
+        if ext {
+            r.skip_extension_additions()?;
+        }
+        Ok(Self { plmn, lac, ci, rac })
+    }
+}
+
+/// `TargetID` CHOICE IE (`id=4`, TS 36.413 §9.2.1.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TargetId {
+    TargetEnbId(TargetEnbId),
+    TargetRncId(TargetRncId),
+    Cgi(Cgi),
+}
+
+impl TargetId {
+    pub(crate) fn encode(&self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_bit(false); // CHOICE ext=0
+        match self {
+            Self::TargetEnbId(t) => {
+                w.write_constrained_int(0, 0, 2)?;
+                t.encode(w)
+            }
+            Self::TargetRncId(t) => {
+                w.write_constrained_int(1, 0, 2)?;
+                t.encode(w)
+            }
+            Self::Cgi(t) => {
+                w.write_constrained_int(2, 0, 2)?;
+                t.encode(w)
+            }
+        }
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        let is_ext = r.read_bit()?;
+        if is_ext {
+            let ext_idx = r.read_normally_small_non_neg_int()?;
+            return Err(S1apError::InvalidDiscriminant {
+                context: "TargetID CHOICE extension",
+                value: ext_idx,
+            });
+        }
+        match r.read_constrained_int(0, 2)? {
+            0 => Ok(Self::TargetEnbId(TargetEnbId::decode(r)?)),
+            1 => Ok(Self::TargetRncId(TargetRncId::decode(r)?)),
+            2 => Ok(Self::Cgi(Cgi::decode(r)?)),
+            other => Err(S1apError::InvalidDiscriminant {
+                context: "TargetID CHOICE",
+                value: other,
+            }),
+        }
+    }
+}
+
+/// `E-RABDataForwardingItem` (`id=14` inside `id=12`, TS 36.413 §9.1.5.2).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ERabDataForwardingItem {
+    pub e_rab_id: u8,
+    pub dl_transport_layer_address: Option<TransportLayerAddress>,
+    pub dl_gtp_teid: Option<GtpTeid>,
+    pub ul_transport_layer_address: Option<TransportLayerAddress>,
+    pub ul_gtp_teid: Option<GtpTeid>,
+}
+
+impl ERabDataForwardingItem {
+    pub(crate) fn encode(&self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_bit(false); // ext
+        w.write_bit(self.dl_transport_layer_address.is_some());
+        w.write_bit(self.dl_gtp_teid.is_some());
+        w.write_bit(self.ul_transport_layer_address.is_some());
+        w.write_bit(self.ul_gtp_teid.is_some());
+        w.write_bit(false); // opt iE-Extensions
+        write_e_rab_id(w, self.e_rab_id)?;
+        if let Some(tla) = &self.dl_transport_layer_address {
+            tla.encode(w)?;
+        }
+        if let Some(teid) = self.dl_gtp_teid {
+            teid.encode(w)?;
+        }
+        if let Some(tla) = &self.ul_transport_layer_address {
+            tla.encode(w)?;
+        }
+        if let Some(teid) = self.ul_gtp_teid {
+            teid.encode(w)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        let ext = r.read_bit()?;
+        let has_dl_tla = r.read_bit()?;
+        let has_dl_teid = r.read_bit()?;
+        let has_ul_tla = r.read_bit()?;
+        let has_ul_teid = r.read_bit()?;
+        let has_ie_ext = r.read_bit()?;
+        let e_rab_id = read_e_rab_id(r)?;
+        let dl_transport_layer_address = if has_dl_tla {
+            Some(TransportLayerAddress::decode(r)?)
+        } else {
+            None
+        };
+        let dl_gtp_teid = if has_dl_teid {
+            Some(GtpTeid::decode(r)?)
+        } else {
+            None
+        };
+        let ul_transport_layer_address = if has_ul_tla {
+            Some(TransportLayerAddress::decode(r)?)
+        } else {
+            None
+        };
+        let ul_gtp_teid = if has_ul_teid {
+            Some(GtpTeid::decode(r)?)
+        } else {
+            None
+        };
+        if has_ie_ext {
+            skip_protocol_extension_container(r)?;
+        }
+        if ext {
+            r.skip_extension_additions()?;
+        }
+        Ok(Self {
+            e_rab_id,
+            dl_transport_layer_address,
+            dl_gtp_teid,
+            ul_transport_layer_address,
+            ul_gtp_teid,
+        })
+    }
+}
+
+/// `E-RABToBeSetupItemHOReq` (`id=54` inside `id=53`, TS 36.413 §9.1.5.4).
+///
+/// Note the TS 36.413 wire field order: `e-RAB-ID`, `transportLayerAddress`, `gTP-TEID`,
+/// `e-RABlevelQosParameters`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ERabToBeSetupItemHoReq {
+    pub e_rab_id: u8,
+    pub transport_layer_address: TransportLayerAddress,
+    pub gtp_teid: GtpTeid,
+    pub qos: ERabLevelQosParameters,
+}
+
+impl ERabToBeSetupItemHoReq {
+    pub(crate) fn encode(&self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_bit(false); // ext
+        w.write_bit(false); // opt iE-Extensions
+        write_e_rab_id(w, self.e_rab_id)?;
+        self.transport_layer_address.encode(w)?;
+        self.gtp_teid.encode(w)?;
+        self.qos.encode(w)
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        let ext = r.read_bit()?;
+        let has_ie_ext = r.read_bit()?;
+        let e_rab_id = read_e_rab_id(r)?;
+        let transport_layer_address = TransportLayerAddress::decode(r)?;
+        let gtp_teid = GtpTeid::decode(r)?;
+        let qos = ERabLevelQosParameters::decode(r)?;
+        if has_ie_ext {
+            skip_protocol_extension_container(r)?;
+        }
+        if ext {
+            r.skip_extension_additions()?;
+        }
+        Ok(Self {
+            e_rab_id,
+            transport_layer_address,
+            gtp_teid,
+            qos,
+        })
+    }
+}
+
+/// `E-RABAdmittedItem` (`id=20` inside `id=18`, TS 36.413 §9.1.5.5).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ERabAdmittedItem {
+    pub e_rab_id: u8,
+    pub transport_layer_address: TransportLayerAddress,
+    pub gtp_teid: GtpTeid,
+    pub dl_transport_layer_address: Option<TransportLayerAddress>,
+    pub dl_gtp_teid: Option<GtpTeid>,
+    pub ul_transport_layer_address: Option<TransportLayerAddress>,
+    pub ul_gtp_teid: Option<GtpTeid>,
+}
+
+impl ERabAdmittedItem {
+    pub(crate) fn encode(&self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_bit(false); // ext
+        w.write_bit(self.dl_transport_layer_address.is_some());
+        w.write_bit(self.dl_gtp_teid.is_some());
+        w.write_bit(self.ul_transport_layer_address.is_some());
+        w.write_bit(self.ul_gtp_teid.is_some());
+        w.write_bit(false); // opt iE-Extensions
+        write_e_rab_id(w, self.e_rab_id)?;
+        self.transport_layer_address.encode(w)?;
+        self.gtp_teid.encode(w)?;
+        if let Some(tla) = &self.dl_transport_layer_address {
+            tla.encode(w)?;
+        }
+        if let Some(teid) = self.dl_gtp_teid {
+            teid.encode(w)?;
+        }
+        if let Some(tla) = &self.ul_transport_layer_address {
+            tla.encode(w)?;
+        }
+        if let Some(teid) = self.ul_gtp_teid {
+            teid.encode(w)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        let ext = r.read_bit()?;
+        let has_dl_tla = r.read_bit()?;
+        let has_dl_teid = r.read_bit()?;
+        let has_ul_tla = r.read_bit()?;
+        let has_ul_teid = r.read_bit()?;
+        let has_ie_ext = r.read_bit()?;
+        let e_rab_id = read_e_rab_id(r)?;
+        let transport_layer_address = TransportLayerAddress::decode(r)?;
+        let gtp_teid = GtpTeid::decode(r)?;
+        let dl_transport_layer_address = if has_dl_tla {
+            Some(TransportLayerAddress::decode(r)?)
+        } else {
+            None
+        };
+        let dl_gtp_teid = if has_dl_teid {
+            Some(GtpTeid::decode(r)?)
+        } else {
+            None
+        };
+        let ul_transport_layer_address = if has_ul_tla {
+            Some(TransportLayerAddress::decode(r)?)
+        } else {
+            None
+        };
+        let ul_gtp_teid = if has_ul_teid {
+            Some(GtpTeid::decode(r)?)
+        } else {
+            None
+        };
+        if has_ie_ext {
+            skip_protocol_extension_container(r)?;
+        }
+        if ext {
+            r.skip_extension_additions()?;
+        }
+        Ok(Self {
+            e_rab_id,
+            transport_layer_address,
+            gtp_teid,
+            dl_transport_layer_address,
+            dl_gtp_teid,
+            ul_transport_layer_address,
+            ul_gtp_teid,
+        })
+    }
+}
+
+/// `E-RABFailedtoSetupItemHOReqAck` (`id=21` inside `id=19`, TS 36.413 §9.1.5.5).
+pub type ERabFailedToSetupItemHoReqAck = ERabItem;
+
+/// `COUNTvalue` inside `Bearers-SubjectToStatusTransfer-Item` (TS 36.413 §9.2.1.32).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CountValue {
+    /// 12-bit PDCP Sequence Number (`0..=4095`).
+    pub pdcp_sn: u16,
+    /// 20-bit Hyper Frame Number (`0..=1_048_575`).
+    pub hfn: u32,
+}
+
+impl CountValue {
+    pub(crate) fn encode(&self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_bit(false); // ext
+        w.write_bit(false); // opt iE-Extensions
+        w.write_constrained_int(u64::from(self.pdcp_sn), 0, 4095)?;
+        w.write_constrained_int(u64::from(self.hfn), 0, 1_048_575)
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        let ext = r.read_bit()?;
+        let has_ie_ext = r.read_bit()?;
+        let pdcp_sn = r.read_constrained_int(0, 4095)? as u16;
+        let hfn = r.read_constrained_int(0, 1_048_575)? as u32;
+        if has_ie_ext {
+            skip_protocol_extension_container(r)?;
+        }
+        if ext {
+            r.skip_extension_additions()?;
+        }
+        Ok(Self { pdcp_sn, hfn })
+    }
+}
+
+/// `Bearers-SubjectToStatusTransfer-Item` (`id=89`, TS 36.413 §9.2.1.31).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BearersSubjectToStatusTransferItem {
+    pub e_rab_id: u8,
+    pub ul_count_value: CountValue,
+    pub dl_count_value: CountValue,
+    /// Optional 4096-bit (512-byte) `ReceiveStatusofULPDCPSDUs` bitmap.
+    #[serde(with = "opt_bytes_serde")]
+    pub receive_status_of_ul_pdcp_sdus: Option<Bytes>,
+}
+
+impl BearersSubjectToStatusTransferItem {
+    pub(crate) fn encode(&self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_bit(false); // ext
+        w.write_bit(self.receive_status_of_ul_pdcp_sdus.is_some());
+        w.write_bit(false); // opt iE-Extensions
+        write_e_rab_id(w, self.e_rab_id)?;
+        self.ul_count_value.encode(w)?;
+        self.dl_count_value.encode(w)?;
+        if let Some(bits) = &self.receive_status_of_ul_pdcp_sdus {
+            if bits.len() != 512 {
+                return Err(S1apError::LengthOutOfRange {
+                    context: "ReceiveStatusofULPDCPSDUs",
+                    length: bits.len(),
+                    min: 512,
+                    max: 512,
+                });
+            }
+            w.write_bit_string(bits, 4096, Some(4096), Some(4096), false)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        let ext = r.read_bit()?;
+        let has_recv = r.read_bit()?;
+        let has_ie_ext = r.read_bit()?;
+        let e_rab_id = read_e_rab_id(r)?;
+        let ul_count_value = CountValue::decode(r)?;
+        let dl_count_value = CountValue::decode(r)?;
+        let receive_status_of_ul_pdcp_sdus = if has_recv {
+            let (bytes, _) = r.read_bit_string(Some(4096), Some(4096), false)?;
+            Some(Bytes::from(bytes))
+        } else {
+            None
+        };
+        if has_ie_ext {
+            skip_protocol_extension_container(r)?;
+        }
+        if ext {
+            r.skip_extension_additions()?;
+        }
+        Ok(Self {
+            e_rab_id,
+            ul_count_value,
+            dl_count_value,
+            receive_status_of_ul_pdcp_sdus,
+        })
+    }
+}
+
+/// `ENB-StatusTransfer-TransparentContainer` IE (`id=90`, TS 36.413 §9.2.1.31).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EnbStatusTransferTransparentContainer {
+    pub bearers_subject_to_status_transfer: Vec<BearersSubjectToStatusTransferItem>,
+}
+
+impl EnbStatusTransferTransparentContainer {
+    pub(crate) fn encode(&self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_bit(false); // ext
+        w.write_bit(false); // opt iE-Extensions
+        w.write_constrained_int(self.bearers_subject_to_status_transfer.len() as u64, 1, 256)?;
+        for item in &self.bearers_subject_to_status_transfer {
+            write_single_container(
+                w,
+                ProtocolIeId::BearersSubjectToStatusTransferItem.as_u16(),
+                Criticality::Ignore,
+                |iw| item.encode(iw),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        let ext = r.read_bit()?;
+        let has_ie_ext = r.read_bit()?;
+        let cnt = r.read_constrained_int(1, 256)? as usize;
+        let mut bearers = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            bearers.push(read_single_container(
+                r,
+                ProtocolIeId::BearersSubjectToStatusTransferItem.as_u16(),
+                BearersSubjectToStatusTransferItem::decode,
+            )?);
+        }
+        if has_ie_ext {
+            skip_protocol_extension_container(r)?;
+        }
+        if ext {
+            r.skip_extension_additions()?;
+        }
+        Ok(Self {
+            bearers_subject_to_status_transfer: bearers,
+        })
+    }
+}
+
+/// `Cell-Size` ENUMERATED inside `LastVisitedEUTRANCellInformation` (TS 36.413 §9.2.1.43).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CellSize {
+    VerySmall,
+    Small,
+    Medium,
+    Large,
+    Unknown(u32),
+}
+
+impl CellSize {
+    pub const ROOT_COUNT: u32 = 4;
+
+    pub const fn to_index(self) -> u32 {
+        match self {
+            Self::VerySmall => 0,
+            Self::Small => 1,
+            Self::Medium => 2,
+            Self::Large => 3,
+            Self::Unknown(v) => v,
+        }
+    }
+
+    pub const fn from_index(idx: u32) -> Self {
+        match idx {
+            0 => Self::VerySmall,
+            1 => Self::Small,
+            2 => Self::Medium,
+            3 => Self::Large,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// `LastVisitedEUTRANCellInformation` inside `SourceeNB-ToTargeteNB-TransparentContainer`
+/// (TS 36.413 §9.2.1.43).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LastVisitedEutranCellInfo {
+    pub global_cell_id: EutranCgi,
+    pub cell_size: CellSize,
+    /// Time UE stayed in cell in seconds (`0..=4095`).
+    pub time_ue_stayed_in_cell: u16,
+}
+
+/// Helper for encoding/decoding `SourceeNB-ToTargeteNB-TransparentContainer` (TS 36.413 §9.2.1.58)
+/// carried inside `Source-ToTarget-TransparentContainer` (`OCTET STRING`, `id=104`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SourceEnbToTargetEnbTransparentContainer {
+    #[serde(with = "bytes_serde")]
+    pub rrc_container: Bytes,
+    pub target_cell_id: EutranCgi,
+    pub subscriber_profile_id_for_rfp: Option<u16>,
+    pub ue_history_information: Vec<LastVisitedEutranCellInfo>,
+}
+
+impl SourceEnbToTargetEnbTransparentContainer {
+    /// APER-encodes this container into bytes suitable for `Source-ToTarget-TransparentContainer`.
+    pub fn encode(&self) -> Result<Bytes, S1apError> {
+        let mut w = AperWriter::new();
+        w.write_bit(false); // ext
+        w.write_bit(false); // opt e-RABInformationList
+        w.write_bit(self.subscriber_profile_id_for_rfp.is_some()); // opt subscriberProfileIDforRFP
+        w.write_bit(false); // opt iE-Extensions
+        w.write_octet_string(&self.rrc_container, None, None, false)?;
+        self.target_cell_id.encode(&mut w)?;
+        if let Some(spid) = self.subscriber_profile_id_for_rfp {
+            w.write_constrained_int(u64::from(spid), 1, 256)?;
+        }
+        w.write_constrained_int(self.ue_history_information.len() as u64, 1, 16)?;
+        for cell in &self.ue_history_information {
+            // LastVisitedCell-Item CHOICE { e-UTRAN-Cell(0), uTRAN-Cell(1), gERAN-Cell(2), ... }
+            w.write_bit(false); // CHOICE ext=0
+            w.write_constrained_int(0, 0, 2)?;
+            // LastVisitedEUTRANCellInformation
+            w.write_bit(false); // ext
+            w.write_bit(false); // opt iE-Extensions
+            cell.global_cell_id.encode(&mut w)?;
+            // CellType
+            w.write_bit(false); // ext
+            w.write_bit(false); // opt iE-Extensions
+            w.write_enumerated(cell.cell_size.to_index(), CellSize::ROOT_COUNT, true)?;
+            // Time-UE-StayedInCell ::= INTEGER (0..4095)
+            w.write_constrained_int(u64::from(cell.time_ue_stayed_in_cell), 0, 4095)?;
+        }
+        Ok(w.into_bytes())
+    }
+}
+
+/// Helper for encoding `TargeteNB-ToSourceeNB-TransparentContainer` (TS 36.413 §9.2.1.59)
+/// carried inside `Target-ToSource-TransparentContainer` (`OCTET STRING`, `id=123`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TargetEnbToSourceEnbTransparentContainer {
+    #[serde(with = "bytes_serde")]
+    pub rrc_container: Bytes,
+}
+
+impl TargetEnbToSourceEnbTransparentContainer {
+    /// APER-encodes this container into bytes suitable for `Target-ToSource-TransparentContainer`.
+    pub fn encode(&self) -> Result<Bytes, S1apError> {
+        let mut w = AperWriter::new();
+        w.write_bit(false); // ext
+        w.write_bit(false); // opt iE-Extensions
+        w.write_octet_string(&self.rrc_container, None, None, false)?;
+        Ok(w.into_bytes())
+    }
+}
+
+/// `OverloadAction` ENUMERATED inside `OverloadResponse` (TS 36.413 §9.2.3.20, 3 roots + extensions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OverloadAction {
+    RejectRrcCrNonEmergencyMoDt,
+    RejectRrcCrSignalling,
+    PermitEmergencySessionsAndMobileTerminatedServicesOnly,
+    PermitHighPrioritySessionsAndMobileTerminatedServicesOnly,
+    RejectDelayTolerantAccess,
+    PermitHighPrioritySessionsAndExceptionReportingAndMobileTerminatedServicesOnly,
+    NotAcceptMoDataOrDelayTolerantAccessFromCpCiot,
+    Unknown(u32),
+}
+
+impl OverloadAction {
+    pub const ROOT_COUNT: u32 = 3;
+
+    pub const fn to_index(self) -> u32 {
+        match self {
+            Self::RejectRrcCrNonEmergencyMoDt => 0,
+            Self::RejectRrcCrSignalling => 1,
+            Self::PermitEmergencySessionsAndMobileTerminatedServicesOnly => 2,
+            Self::PermitHighPrioritySessionsAndMobileTerminatedServicesOnly => 3,
+            Self::RejectDelayTolerantAccess => 4,
+            Self::PermitHighPrioritySessionsAndExceptionReportingAndMobileTerminatedServicesOnly => {
+                5
+            }
+            Self::NotAcceptMoDataOrDelayTolerantAccessFromCpCiot => 6,
+            Self::Unknown(v) => v,
+        }
+    }
+
+    pub const fn from_index(idx: u32) -> Self {
+        match idx {
+            0 => Self::RejectRrcCrNonEmergencyMoDt,
+            1 => Self::RejectRrcCrSignalling,
+            2 => Self::PermitEmergencySessionsAndMobileTerminatedServicesOnly,
+            3 => Self::PermitHighPrioritySessionsAndMobileTerminatedServicesOnly,
+            4 => Self::RejectDelayTolerantAccess,
+            5 => {
+                Self::PermitHighPrioritySessionsAndExceptionReportingAndMobileTerminatedServicesOnly
+            }
+            6 => Self::NotAcceptMoDataOrDelayTolerantAccessFromCpCiot,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub(crate) fn encode(self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_enumerated(self.to_index(), Self::ROOT_COUNT, true)
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        Ok(Self::from_index(r.read_enumerated(Self::ROOT_COUNT, true)?))
+    }
+}
+
+/// `OverloadResponse` CHOICE IE (`id=101`, TS 36.413 §9.2.3.19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OverloadResponse {
+    OverloadAction(OverloadAction),
+}
+
+impl OverloadResponse {
+    pub(crate) fn encode(self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_bit(false); // CHOICE ext=0; 1 root alternative -> 0 index bits
+        match self {
+            Self::OverloadAction(action) => action.encode(w),
+        }
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        let is_ext = r.read_bit()?;
+        if is_ext {
+            let ext_idx = r.read_normally_small_non_neg_int()?;
+            return Err(S1apError::InvalidDiscriminant {
+                context: "OverloadResponse CHOICE extension",
+                value: ext_idx,
+            });
+        }
+        Ok(Self::OverloadAction(OverloadAction::decode(r)?))
+    }
+}
+
+/// `SecondaryRATType` ENUMERATED inside `SecondaryRATDataUsageReportItem` (TS 36.413 §9.2.1.127).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SecondaryRatType {
+    Nr,
+    Unlicensed,
+    Unknown(u32),
+}
+
+impl SecondaryRatType {
+    pub const ROOT_COUNT: u32 = 1;
+
+    pub const fn to_index(self) -> u32 {
+        match self {
+            Self::Nr => 0,
+            Self::Unlicensed => 1,
+            Self::Unknown(v) => v,
+        }
+    }
+
+    pub const fn from_index(idx: u32) -> Self {
+        match idx {
+            0 => Self::Nr,
+            1 => Self::Unlicensed,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub(crate) fn encode(self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_enumerated(self.to_index(), Self::ROOT_COUNT, true)
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        Ok(Self::from_index(r.read_enumerated(Self::ROOT_COUNT, true)?))
+    }
+}
+
+/// `E-RABUsageReportItem` (`id=267`, TS 36.413 §9.2.1.128).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ERabUsageReportItem {
+    /// 4-octet UTC start timestamp (`OCTET STRING (SIZE(4))`).
+    pub start_timestamp: [u8; 4],
+    /// 4-octet UTC end timestamp (`OCTET STRING (SIZE(4))`).
+    pub end_timestamp: [u8; 4],
+    /// Uplink octet usage count (`INTEGER (0..18446744073709551615)`).
+    pub usage_count_ul: u64,
+    /// Downlink octet usage count (`INTEGER (0..18446744073709551615)`).
+    pub usage_count_dl: u64,
+}
+
+impl ERabUsageReportItem {
+    pub(crate) fn encode(&self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_bit(false); // ext
+        w.write_bit(false); // opt iE-Extensions
+        w.write_octet_string(&self.start_timestamp, Some(4), Some(4), false)?;
+        w.write_octet_string(&self.end_timestamp, Some(4), Some(4), false)?;
+        w.write_constrained_int(self.usage_count_ul, 0, u64::MAX)?;
+        w.write_constrained_int(self.usage_count_dl, 0, u64::MAX)
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        let ext = r.read_bit()?;
+        let has_ie_ext = r.read_bit()?;
+        let start = r.read_octet_string(Some(4), Some(4), false)?;
+        let end = r.read_octet_string(Some(4), Some(4), false)?;
+        let usage_count_ul = r.read_constrained_int(0, u64::MAX)?;
+        let usage_count_dl = r.read_constrained_int(0, u64::MAX)?;
+        if has_ie_ext {
+            skip_protocol_extension_container(r)?;
+        }
+        if ext {
+            r.skip_extension_additions()?;
+        }
+        Ok(Self {
+            start_timestamp: [start[0], start[1], start[2], start[3]],
+            end_timestamp: [end[0], end[1], end[2], end[3]],
+            usage_count_ul,
+            usage_count_dl,
+        })
+    }
+}
+
+/// `SecondaryRATDataUsageReportItem` (`id=265` inside `id=264`, TS 36.413 §9.1.21.1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SecondaryRatDataUsageReportItem {
+    pub e_rab_id: u8,
+    pub secondary_rat_type: SecondaryRatType,
+    /// `E-RABUsageReportList` (`SIZE(1..2)`).
+    pub e_rab_usage_report_list: Vec<ERabUsageReportItem>,
+}
+
+impl SecondaryRatDataUsageReportItem {
+    pub(crate) fn encode(&self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_bit(false); // ext
+        w.write_bit(false); // opt iE-Extensions
+        write_e_rab_id(w, self.e_rab_id)?;
+        self.secondary_rat_type.encode(w)?;
+        w.write_constrained_int(self.e_rab_usage_report_list.len() as u64, 1, 2)?;
+        for item in &self.e_rab_usage_report_list {
+            write_single_container(
+                w,
+                ProtocolIeId::ERabUsageReportItem.as_u16(),
+                Criticality::Ignore,
+                |iw| item.encode(iw),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        let ext = r.read_bit()?;
+        let has_ie_ext = r.read_bit()?;
+        let e_rab_id = read_e_rab_id(r)?;
+        let secondary_rat_type = SecondaryRatType::decode(r)?;
+        let cnt = r.read_constrained_int(1, 2)? as usize;
+        let mut e_rab_usage_report_list = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            e_rab_usage_report_list.push(read_single_container(
+                r,
+                ProtocolIeId::ERabUsageReportItem.as_u16(),
+                ERabUsageReportItem::decode,
+            )?);
+        }
+        if has_ie_ext {
+            skip_protocol_extension_container(r)?;
+        }
+        if ext {
+            r.skip_extension_additions()?;
+        }
+        Ok(Self {
+            e_rab_id,
+            secondary_rat_type,
+            e_rab_usage_report_list,
+        })
+    }
+}
+
+/// `HandoverFlag` ENUMERATED IE (`id=266`, TS 36.413 §9.2.1.129).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HandoverFlag {
+    HandoverPreparation,
+    Unknown(u32),
+}
+
+impl HandoverFlag {
+    pub const ROOT_COUNT: u32 = 1;
+
+    pub const fn to_index(self) -> u32 {
+        match self {
+            Self::HandoverPreparation => 0,
+            Self::Unknown(v) => v,
+        }
+    }
+
+    pub const fn from_index(idx: u32) -> Self {
+        match idx {
+            0 => Self::HandoverPreparation,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub(crate) fn encode(self, w: &mut AperWriter) -> Result<(), S1apError> {
+        w.write_enumerated(self.to_index(), Self::ROOT_COUNT, true)
+    }
+
+    pub(crate) fn decode(r: &mut AperReader<'_>) -> Result<Self, S1apError> {
+        Ok(Self::from_index(r.read_enumerated(Self::ROOT_COUNT, true)?))
+    }
+}
+
 // ============================================================================
 // Unified `S1apIe`, `IeValue` (Typed + Raw), and `ProtocolIeField`
 // ============================================================================
@@ -2525,6 +3577,24 @@ pub enum S1apIe {
     CriticalityDiagnostics(CriticalityDiagnostics),
     ExtendedBitRate(u64),
     SubscriberProfileIdForRfp(u16),
+    // Phase 2 Dedicated Bearer, S1 Handover, Overload & Secondary RAT Usage Report IEs
+    ERabToBeSetupListBearerSuReq(Vec<ERabToBeSetupItemBearerSuReq>),
+    ERabSetupListBearerSuRes(Vec<ERabSetupItemBearerSuRes>),
+    ERabToBeModifiedListBearerModReq(Vec<ERabToBeModifiedItemBearerModReq>),
+    ERabModifyListBearerModRes(Vec<ERabModifyItemBearerModRes>),
+    ERabReleaseListBearerRelComp(Vec<ERabReleaseItemBearerRelComp>),
+    HandoverType(HandoverType),
+    TargetId(TargetId),
+    SourceToTargetTransparentContainer(#[serde(with = "bytes_serde")] Bytes),
+    TargetToSourceTransparentContainer(#[serde(with = "bytes_serde")] Bytes),
+    ERabSubjecttoDataForwardingList(Vec<ERabDataForwardingItem>),
+    ERabToBeSetupListHoReq(Vec<ERabToBeSetupItemHoReq>),
+    ERabAdmittedList(Vec<ERabAdmittedItem>),
+    ERabFailedToSetupListHoReqAck(Vec<ERabFailedToSetupItemHoReqAck>),
+    EnbStatusTransferTransparentContainer(EnbStatusTransferTransparentContainer),
+    OverloadResponse(OverloadResponse),
+    SecondaryRatDataUsageReportList(Vec<SecondaryRatDataUsageReportItem>),
+    HandoverFlag(HandoverFlag),
 }
 
 impl S1apIe {
@@ -2707,6 +3777,135 @@ impl S1apIe {
             Self::SubscriberProfileIdForRfp(spid) => {
                 w.write_constrained_int(u64::from(*spid), 1, 256)
             }
+            Self::ERabToBeSetupListBearerSuReq(items) => {
+                w.write_constrained_int(items.len() as u64, 1, 256)?;
+                for item in items {
+                    write_single_container(
+                        w,
+                        ProtocolIeId::ERabToBeSetupItemBearerSuReq.as_u16(),
+                        Criticality::Reject,
+                        |iw| item.encode(iw),
+                    )?;
+                }
+                Ok(())
+            }
+            Self::ERabSetupListBearerSuRes(items) => {
+                w.write_constrained_int(items.len() as u64, 1, 256)?;
+                for item in items {
+                    write_single_container(
+                        w,
+                        ProtocolIeId::ERabSetupItemBearerSuRes.as_u16(),
+                        Criticality::Ignore,
+                        |iw| item.encode(iw),
+                    )?;
+                }
+                Ok(())
+            }
+            Self::ERabToBeModifiedListBearerModReq(items) => {
+                w.write_constrained_int(items.len() as u64, 1, 256)?;
+                for item in items {
+                    write_single_container(
+                        w,
+                        ProtocolIeId::ERabToBeModifiedItemBearerModReq.as_u16(),
+                        Criticality::Reject,
+                        |iw| item.encode(iw),
+                    )?;
+                }
+                Ok(())
+            }
+            Self::ERabModifyListBearerModRes(items) => {
+                w.write_constrained_int(items.len() as u64, 1, 256)?;
+                for item in items {
+                    write_single_container(
+                        w,
+                        ProtocolIeId::ERabModifyItemBearerModRes.as_u16(),
+                        Criticality::Ignore,
+                        |iw| item.encode(iw),
+                    )?;
+                }
+                Ok(())
+            }
+            Self::ERabReleaseListBearerRelComp(items) => {
+                w.write_constrained_int(items.len() as u64, 1, 256)?;
+                for item in items {
+                    write_single_container(
+                        w,
+                        ProtocolIeId::ERabReleaseItemBearerRelComp.as_u16(),
+                        Criticality::Ignore,
+                        |iw| item.encode(iw),
+                    )?;
+                }
+                Ok(())
+            }
+            Self::HandoverType(ht) => ht.encode(w),
+            Self::TargetId(tid) => tid.encode(w),
+            Self::SourceToTargetTransparentContainer(raw)
+            | Self::TargetToSourceTransparentContainer(raw) => {
+                w.write_octet_string(raw, None, None, false)
+            }
+            Self::ERabSubjecttoDataForwardingList(items) => {
+                w.write_constrained_int(items.len() as u64, 1, 256)?;
+                for item in items {
+                    write_single_container(
+                        w,
+                        ProtocolIeId::ERabDataForwardingItem.as_u16(),
+                        Criticality::Ignore,
+                        |iw| item.encode(iw),
+                    )?;
+                }
+                Ok(())
+            }
+            Self::ERabToBeSetupListHoReq(items) => {
+                w.write_constrained_int(items.len() as u64, 1, 256)?;
+                for item in items {
+                    write_single_container(
+                        w,
+                        ProtocolIeId::ERabToBeSetupItemHoReq.as_u16(),
+                        Criticality::Reject,
+                        |iw| item.encode(iw),
+                    )?;
+                }
+                Ok(())
+            }
+            Self::ERabAdmittedList(items) => {
+                w.write_constrained_int(items.len() as u64, 1, 256)?;
+                for item in items {
+                    write_single_container(
+                        w,
+                        ProtocolIeId::ERabAdmittedItem.as_u16(),
+                        Criticality::Ignore,
+                        |iw| item.encode(iw),
+                    )?;
+                }
+                Ok(())
+            }
+            Self::ERabFailedToSetupListHoReqAck(items) => {
+                w.write_constrained_int(items.len() as u64, 1, 256)?;
+                for item in items {
+                    write_single_container(
+                        w,
+                        ProtocolIeId::ERabFailedtoSetupItemHoReqAck.as_u16(),
+                        Criticality::Ignore,
+                        |iw| item.encode(iw),
+                    )?;
+                }
+                Ok(())
+            }
+            Self::EnbStatusTransferTransparentContainer(c) => c.encode(w),
+            Self::OverloadResponse(ov) => ov.encode(w),
+            Self::SecondaryRatDataUsageReportList(items) => {
+                w.write_constrained_int(items.len() as u64, 1, 256)?;
+                for item in items {
+                    write_single_container(
+                        w,
+                        ProtocolIeId::SecondaryRatDataUsageReportItem.as_u16(),
+                        Criticality::Ignore,
+                        |iw| item.encode(iw),
+                    )?;
+                }
+                Ok(())
+            }
+            Self::HandoverFlag(flag) => flag.encode(w),
         }
     }
 
@@ -2935,6 +4134,147 @@ impl S1apIe {
             ProtocolIeId::SubscriberProfileIdForRfp => {
                 Self::SubscriberProfileIdForRfp(r.read_constrained_int(1, 256)? as u16)
             }
+            ProtocolIeId::ERabToBeSetupListBearerSuReq => {
+                let cnt = r.read_constrained_int(1, 256)? as usize;
+                let mut items = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    items.push(read_single_container(
+                        &mut r,
+                        ProtocolIeId::ERabToBeSetupItemBearerSuReq.as_u16(),
+                        ERabToBeSetupItemBearerSuReq::decode,
+                    )?);
+                }
+                Self::ERabToBeSetupListBearerSuReq(items)
+            }
+            ProtocolIeId::ERabSetupListBearerSuRes => {
+                let cnt = r.read_constrained_int(1, 256)? as usize;
+                let mut items = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    items.push(read_single_container(
+                        &mut r,
+                        ProtocolIeId::ERabSetupItemBearerSuRes.as_u16(),
+                        ERabSetupItemBearerSuRes::decode,
+                    )?);
+                }
+                Self::ERabSetupListBearerSuRes(items)
+            }
+            ProtocolIeId::ERabToBeModifiedListBearerModReq => {
+                let cnt = r.read_constrained_int(1, 256)? as usize;
+                let mut items = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    items.push(read_single_container(
+                        &mut r,
+                        ProtocolIeId::ERabToBeModifiedItemBearerModReq.as_u16(),
+                        ERabToBeModifiedItemBearerModReq::decode,
+                    )?);
+                }
+                Self::ERabToBeModifiedListBearerModReq(items)
+            }
+            ProtocolIeId::ERabModifyListBearerModRes => {
+                let cnt = r.read_constrained_int(1, 256)? as usize;
+                let mut items = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    items.push(read_single_container(
+                        &mut r,
+                        ProtocolIeId::ERabModifyItemBearerModRes.as_u16(),
+                        ERabModifyItemBearerModRes::decode,
+                    )?);
+                }
+                Self::ERabModifyListBearerModRes(items)
+            }
+            ProtocolIeId::ERabReleaseListBearerRelComp => {
+                let cnt = r.read_constrained_int(1, 256)? as usize;
+                let mut items = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    items.push(read_single_container(
+                        &mut r,
+                        ProtocolIeId::ERabReleaseItemBearerRelComp.as_u16(),
+                        ERabReleaseItemBearerRelComp::decode,
+                    )?);
+                }
+                Self::ERabReleaseListBearerRelComp(items)
+            }
+            ProtocolIeId::HandoverType => Self::HandoverType(HandoverType::decode(&mut r)?),
+            ProtocolIeId::TargetId => Self::TargetId(TargetId::decode(&mut r)?),
+            ProtocolIeId::SourceToTargetTransparentContainer => {
+                Self::SourceToTargetTransparentContainer(Bytes::from(
+                    r.read_octet_string(None, None, false)?,
+                ))
+            }
+            ProtocolIeId::TargetToSourceTransparentContainer => {
+                Self::TargetToSourceTransparentContainer(Bytes::from(
+                    r.read_octet_string(None, None, false)?,
+                ))
+            }
+            ProtocolIeId::ERabSubjecttoDataForwardingList => {
+                let cnt = r.read_constrained_int(1, 256)? as usize;
+                let mut items = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    items.push(read_single_container(
+                        &mut r,
+                        ProtocolIeId::ERabDataForwardingItem.as_u16(),
+                        ERabDataForwardingItem::decode,
+                    )?);
+                }
+                Self::ERabSubjecttoDataForwardingList(items)
+            }
+            ProtocolIeId::ERabToBeSetupListHoReq => {
+                let cnt = r.read_constrained_int(1, 256)? as usize;
+                let mut items = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    items.push(read_single_container(
+                        &mut r,
+                        ProtocolIeId::ERabToBeSetupItemHoReq.as_u16(),
+                        ERabToBeSetupItemHoReq::decode,
+                    )?);
+                }
+                Self::ERabToBeSetupListHoReq(items)
+            }
+            ProtocolIeId::ERabAdmittedList => {
+                let cnt = r.read_constrained_int(1, 256)? as usize;
+                let mut items = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    items.push(read_single_container(
+                        &mut r,
+                        ProtocolIeId::ERabAdmittedItem.as_u16(),
+                        ERabAdmittedItem::decode,
+                    )?);
+                }
+                Self::ERabAdmittedList(items)
+            }
+            ProtocolIeId::ERabFailedToSetupListHoReqAck => {
+                let cnt = r.read_constrained_int(1, 256)? as usize;
+                let mut items = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    items.push(read_single_container(
+                        &mut r,
+                        ProtocolIeId::ERabFailedtoSetupItemHoReqAck.as_u16(),
+                        ERabFailedToSetupItemHoReqAck::decode,
+                    )?);
+                }
+                Self::ERabFailedToSetupListHoReqAck(items)
+            }
+            ProtocolIeId::EnbStatusTransferTransparentContainer => {
+                Self::EnbStatusTransferTransparentContainer(
+                    EnbStatusTransferTransparentContainer::decode(&mut r)?,
+                )
+            }
+            ProtocolIeId::OverloadResponse => {
+                Self::OverloadResponse(OverloadResponse::decode(&mut r)?)
+            }
+            ProtocolIeId::SecondaryRatDataUsageReportList => {
+                let cnt = r.read_constrained_int(1, 256)? as usize;
+                let mut items = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    items.push(read_single_container(
+                        &mut r,
+                        ProtocolIeId::SecondaryRatDataUsageReportItem.as_u16(),
+                        SecondaryRatDataUsageReportItem::decode,
+                    )?);
+                }
+                Self::SecondaryRatDataUsageReportList(items)
+            }
+            ProtocolIeId::HandoverFlag => Self::HandoverFlag(HandoverFlag::decode(&mut r)?),
             _ => return Ok(None),
         };
         Ok(Some(decoded))

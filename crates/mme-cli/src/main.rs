@@ -2,13 +2,14 @@
 
 mod tshark_matrix;
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mme_api::spawn_api_server;
 use mme_common::{
@@ -27,7 +28,9 @@ use mme_sim_enb::{
     ALL_EEA_MASK, ALL_EIA_MASK, DEFAULT_IMEISV, DEFAULT_NR_SEC_CAP,
 };
 use mme_transport::{
-    IpPacketCarrier, RawSocketCarrier, SctpChunk, SctpListener, SctpPacket, UdpEncapCarrier,
+    list_npcap_adapters, npcap_version, tun_interface_ipv4, IpPacketCarrier, MacAddr,
+    NpcapCarrier, NpcapCarrierConfig, PlatformTunBackend, RawSocketCarrier, SctpChunk,
+    SctpListener, SctpPacket, TransportError, TunConfig, TunDevice, UdpEncapCarrier,
     UserspaceSctpClient, UserspaceSctpConfig, UserspaceSctpListener, S1AP_PPID,
 };
 use serde::Serialize;
@@ -128,8 +131,18 @@ enum Commands {
     /// Protocol codec inspection tools (`s1ap`, `nas`, `gtpu`, `sctp`)
     Codec(CodecArgs),
 
+    /// Discover installed Npcap runtime version and available L2 network adapters (`--npcap-iface`)
+    ListAdapters(ListAdaptersArgs),
+
     /// Generate live Rust-encoded PDU verification vectors (and optional E2E `.pcapng`) for Wireshark `tshark`
     DumpTsharkMatrix(DumpTsharkMatrixArgs),
+}
+
+#[derive(Debug, Args)]
+struct ListAdaptersArgs {
+    /// Output discovered Npcap runtime and adapters as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -145,6 +158,8 @@ enum CliSctpBackend {
     UdpEncap,
     /// Direct IPPROTO_SCTP (132) IPv4 raw socket (requires root/Administrator)
     Raw,
+    /// Windows L2 Npcap virtual-IP carrier (recommended on Windows for real eNodeBs; avoids ICMP Protocol Unreachable)
+    Npcap,
 }
 
 impl std::fmt::Display for CliSctpBackend {
@@ -152,6 +167,7 @@ impl std::fmt::Display for CliSctpBackend {
         match self {
             Self::UdpEncap => f.write_str("udp-encap"),
             Self::Raw => f.write_str("raw"),
+            Self::Npcap => f.write_str("npcap"),
         }
     }
 }
@@ -174,9 +190,33 @@ struct RunArgs {
     #[arg(long)]
     s1u_bind: Option<SocketAddr>,
 
-    /// Override S1-MME userspace SCTP carrier backend (`udp-encap` or `raw`)
+    /// Override S1-MME userspace SCTP carrier backend (`udp-encap`, `raw`, or `npcap`)
     #[arg(long, value_enum)]
     sctp_backend: Option<CliSctpBackend>,
+
+    /// Windows Npcap adapter name or description substring (see `mme-sim list-adapters`)
+    #[arg(long)]
+    npcap_iface: Option<String>,
+
+    /// Dedicated virtual MME IPv4 address for Npcap L2 carrier (must not be assigned to Windows OS)
+    #[arg(long)]
+    virtual_ip: Option<Ipv4Addr>,
+
+    /// Optional IEEE 802.1Q VLAN ID (`1..=4094`) for Npcap L2 carrier
+    #[arg(long)]
+    vlan_id: Option<u16>,
+
+    /// Optional virtual unicast MAC address for Npcap L2 carrier (e.g., `02:4d:4d:45:00:01`)
+    #[arg(long)]
+    virtual_mac: Option<MacAddr>,
+
+    /// Optional default gateway IPv4 address for off-subnet eNodeBs over Npcap L2 carrier
+    #[arg(long)]
+    gateway_ip: Option<Ipv4Addr>,
+
+    /// Enable or disable OS Layer-3 virtual NIC (Wintun / Linux TUN) user-plane bridge (`true` or `false`)
+    #[arg(long, action = clap::ArgAction::Set)]
+    enable_tun: Option<bool>,
 
     /// Enable or disable the embedded Web Console (`true` or `false`)
     #[arg(long, action = clap::ArgAction::Set)]
@@ -569,6 +609,249 @@ fn cmd_hss_generate(args: &HssGenerateArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+const TUN_BRIDGE_CHANNEL_CAP: usize = 1024;
+
+#[derive(Debug, Serialize)]
+struct AdapterJsonEntry {
+    index: usize,
+    name: String,
+    description: Option<String>,
+    ipv4_addrs: Vec<Ipv4Addr>,
+}
+
+#[derive(Debug, Serialize)]
+struct ListAdaptersOutput {
+    npcap_version: String,
+    adapter_count: usize,
+    adapters: Vec<AdapterJsonEntry>,
+}
+
+fn cmd_list_adapters(args: &ListAdaptersArgs) -> Result<(), CliError> {
+    let version = npcap_version()?;
+    let adapters = list_npcap_adapters()?;
+
+    let entries: Vec<AdapterJsonEntry> = adapters
+        .into_iter()
+        .enumerate()
+        .map(|(i, a)| AdapterJsonEntry {
+            index: i + 1,
+            name: a.name,
+            description: a.description,
+            ipv4_addrs: a.ipv4_addrs,
+        })
+        .collect();
+
+    if args.json {
+        let out = ListAdaptersOutput {
+            npcap_version: version,
+            adapter_count: entries.len(),
+            adapters: entries,
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
+    println!("Npcap Runtime : {version}");
+    println!("Adapters      : {} discovered", entries.len());
+    println!();
+    if entries.is_empty() {
+        println!("  (no capture-capable network adapters reported by Npcap)");
+        return Ok(());
+    }
+
+    println!(
+        "  {:>2}  {:<22}  {:<40}  Device Name (--npcap-iface)",
+        "#", "IPv4 Address(es)", "Description"
+    );
+    println!(
+        "  --  {}  {}  {}",
+        "-".repeat(22),
+        "-".repeat(40),
+        "-".repeat(44)
+    );
+    for entry in &entries {
+        let ipv4_str = if entry.ipv4_addrs.is_empty() {
+            "-".to_string()
+        } else {
+            format_list(&entry.ipv4_addrs)
+        };
+        let desc_str = entry.description.as_deref().unwrap_or("-");
+        println!(
+            "  {:>2}  {:<22}  {:<40}  {}",
+            entry.index, ipv4_str, desc_str, entry.name
+        );
+    }
+    println!();
+    println!(
+        "Tip: Pass --sctp-backend npcap --npcap-iface \"<Device Name or Description>\" --virtual-ip <unused_ipv4>"
+    );
+    Ok(())
+}
+
+/// Resolves the effective S1-MME SCTP carrier backend, updates `cfg.s1_mme` so `/api/v1/health`
+/// and `MmeConfig::validate()` reflect the live transport accurately, and builds a validated
+/// [`NpcapCarrierConfig`] when `npcap` is selected.
+fn resolve_s1mme_backend_and_config(
+    args: &RunArgs,
+    cfg: &mut MmeConfig,
+    requested_s1mme_bind: SocketAddr,
+) -> Result<(CliSctpBackend, Option<NpcapCarrierConfig>), CliError> {
+    let resolved_backend = match args.sctp_backend {
+        Some(b) => b,
+        None => match cfg.s1_mme.sctp_backend {
+            SctpBackend::UserspaceRaw => CliSctpBackend::Raw,
+            SctpBackend::UserspaceNpcap => CliSctpBackend::Npcap,
+            SctpBackend::Memory => CliSctpBackend::UdpEncap,
+            SctpBackend::Lksctp => {
+                return Err(CliError::InvalidArg {
+                    arg: "--sctp-backend",
+                    reason: "config selects 'lksctp'; pass --sctp-backend udp-encap, raw, or npcap on this build".to_string(),
+                });
+            }
+        },
+    };
+
+    match resolved_backend {
+        CliSctpBackend::Npcap => {
+            let interface_name = args
+                .npcap_iface
+                .clone()
+                .or_else(|| cfg.s1_mme.npcap_interface.clone())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CliError::InvalidArg {
+                    arg: "--npcap-iface",
+                    reason: "Npcap backend requires an adapter name (pass --npcap-iface <name> or set s1_mme.npcap_interface; run `mme-sim list-adapters` to list available adapters)".to_string(),
+                })?;
+
+            let virtual_ip = args
+                .virtual_ip
+                .map(IpAddr::V4)
+                .or(cfg.s1_mme.virtual_ip)
+                .ok_or_else(|| CliError::InvalidArg {
+                    arg: "--virtual-ip",
+                    reason: "Npcap backend requires a dedicated virtual IPv4 address not bound to the OS stack (pass --virtual-ip <ipv4> or set s1_mme.virtual_ip)".to_string(),
+                })?;
+
+            let vlan_id = args.vlan_id.or(cfg.s1_mme.vlan_id);
+
+            let mut npcap_cfg =
+                NpcapCarrierConfig::new(interface_name.clone(), virtual_ip, requested_s1mme_bind.port());
+            npcap_cfg.vlan_id = vlan_id;
+            npcap_cfg.virtual_mac = args.virtual_mac.map(|m| m.octets());
+            npcap_cfg.gateway_ip = args.gateway_ip;
+            npcap_cfg.validate()?;
+
+            cfg.s1_mme.sctp_backend = SctpBackend::UserspaceNpcap;
+            cfg.s1_mme.npcap_interface = Some(interface_name);
+            cfg.s1_mme.virtual_ip = Some(virtual_ip);
+            cfg.s1_mme.vlan_id = vlan_id;
+
+            Ok((resolved_backend, Some(npcap_cfg)))
+        }
+        CliSctpBackend::Raw => {
+            cfg.s1_mme.sctp_backend = SctpBackend::UserspaceRaw;
+            Ok((resolved_backend, None))
+        }
+        CliSctpBackend::UdpEncap => {
+            // `mme_common::SctpBackend` has no distinct `UdpEncap` variant; `Memory` is the
+            // unprivileged/loopback backend marker so `/api/v1/health` never misreports `userspace_raw`.
+            cfg.s1_mme.sctp_backend = SctpBackend::Memory;
+            Ok((resolved_backend, None))
+        }
+    }
+}
+
+fn spawn_tun_device_bridge(
+    gtpu: &GtpuUserPlane,
+    tun_dev: Arc<dyn TunDevice>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let (dl_tx, dl_rx) = tokio::sync::mpsc::channel::<Bytes>(TUN_BRIDGE_CHANNEL_CAP);
+    let (ul_tx, mut ul_rx) = tokio::sync::mpsc::channel::<Bytes>(TUN_BRIDGE_CHANNEL_CAP);
+
+    // 1. GTP-U <-> channel bridge owned by GtpuUserPlane
+    let gtpu_bridge_handle = gtpu.spawn_tun_bridge(dl_rx, ul_tx);
+
+    // 2. TUN -> GTP-U downlink reader loop
+    let rx_dev = Arc::clone(&tun_dev);
+    let mut rx_shutdown = shutdown_rx.clone();
+    let tun_rx_handle = tokio::spawn(async move {
+        loop {
+            let pkt = tokio::select! {
+                biased;
+                _ = rx_shutdown.changed() => {
+                    if *rx_shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = rx_dev.read_packet() => match res {
+                    Ok(pkt) => pkt,
+                    Err(TransportError::ChannelClosed) => break,
+                    Err(err) => {
+                        warn!(iface = rx_dev.name(), error = %err, "TUN read_packet failed");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                }
+            };
+            if dl_tx.send(pkt).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // 3. GTP-U -> TUN uplink writer loop
+    let tx_dev = tun_dev;
+    let mut tx_shutdown = shutdown_rx;
+    let tun_tx_handle = tokio::spawn(async move {
+        loop {
+            let pkt = tokio::select! {
+                biased;
+                _ = tx_shutdown.changed() => {
+                    if *tx_shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                maybe_pkt = ul_rx.recv() => match maybe_pkt {
+                    Some(pkt) => pkt,
+                    None => break,
+                }
+            };
+            if let Err(err) = tx_dev.write_packet(&pkt).await {
+                warn!(
+                    iface = tx_dev.name(),
+                    len = pkt.len(),
+                    error = %err,
+                    "TUN write_packet failed"
+                );
+            }
+        }
+    });
+
+    vec![gtpu_bridge_handle, tun_rx_handle, tun_tx_handle]
+}
+
+fn print_tun_open_guidance(tun_name: &str, err: &TransportError) {
+    if cfg!(target_os = "windows") {
+        eprintln!(
+            "Hint (--enable-tun true on Windows): failed to open Wintun virtual NIC '{tun_name}': {err}\n\
+             To enable the Windows Wintun L3 user-plane bridge:\n\
+               1. Download Wintun (https://www.wintun.net/) and copy the matching x64 `wintun.dll`\n\
+                  next to `mme-sim.exe`, into the current working directory, or into `C:\\Windows\\System32\\`.\n\
+               2. Run `mme-sim run --enable-tun true` from an elevated Administrator terminal.\n\
+               3. Or pass `--enable-tun false` to run with the built-in zero-privilege GTP-U traffic engine."
+        );
+    } else {
+        eprintln!(
+            "Hint (--enable-tun true): failed to open native TUN device '{tun_name}': {err}\n\
+             Ensure `/dev/net/tun` is available with CAP_NET_ADMIN/root privileges, or pass `--enable-tun false`."
+        );
+    }
+}
+
 async fn cmd_run(args: &RunArgs) -> Result<(), CliError> {
     let mut cfg = MmeConfig::from_file(&args.config)?;
     let subs_path = resolve_subscribers_path(&args.config, &cfg.subscribers.file);
@@ -590,33 +873,64 @@ async fn cmd_run(args: &RunArgs) -> Result<(), CliError> {
     if let Some(pcap_dir) = &args.pcap_dir {
         cfg.pcap.output_dir = pcap_dir.clone();
     }
+    if let Some(enable_tun) = args.enable_tun {
+        cfg.s1_u.enable_tun = enable_tun;
+    }
 
-    // Resolve SCTP backend (CLI flag takes precedence over config file)
-    let resolved_backend = match args.sctp_backend {
-        Some(b) => b,
-        None => match cfg.s1_mme.sctp_backend {
-            SctpBackend::UserspaceRaw => CliSctpBackend::Raw,
-            SctpBackend::Memory => CliSctpBackend::UdpEncap,
-            SctpBackend::UserspaceNpcap => {
-                return Err(CliError::InvalidArg {
-                    arg: "--sctp-backend",
-                    reason: "config selects 'userspace_npcap' which requires runtime wpcap.dll; pass --sctp-backend udp-encap or --sctp-backend raw".to_string(),
-                });
-            }
-            SctpBackend::Lksctp => {
-                return Err(CliError::InvalidArg {
-                    arg: "--sctp-backend",
-                    reason: "config selects 'lksctp'; pass --sctp-backend udp-encap or --sctp-backend raw on this build".to_string(),
-                });
-            }
-        },
-    };
+    // Resolve SCTP backend (CLI flag takes precedence over config file) and synchronize cfg.s1_mme
+    let (resolved_backend, npcap_cfg) =
+        resolve_s1mme_backend_and_config(args, &mut cfg, requested_s1mme_bind)?;
+
+    if resolved_backend == CliSctpBackend::UdpEncap {
+        info!(
+            bind = %requested_s1mme_bind,
+            health_backend = %cfg.s1_mme.sctp_backend,
+            "Using RFC 6951-style UDP-encapsulated SCTP carrier (zero privileges; health.sctp_backend reports 'memory')"
+        );
+    }
 
     // 1. Bind S1-U GTPv1-U user plane
     let gtpu = Arc::new(GtpuUserPlane::bind(requested_s1u_bind).await?);
     let actual_s1u_addr = gtpu.local_addr()?;
     cfg.s1_u.bind_addr = actual_s1u_addr.ip();
     cfg.s1_u.port = actual_s1u_addr.port();
+
+    // 1b. Optionally open OS Layer-3 virtual NIC (Wintun / Linux TUN)
+    let opened_tun: Option<(Arc<dyn TunDevice>, Ipv4Addr)> = if cfg.s1_u.enable_tun {
+        let default_tun_name = if cfg!(target_os = "windows") {
+            "MME-S1U"
+        } else {
+            "mme-tun0"
+        };
+        let tun_name = cfg
+            .s1_u
+            .tun_name
+            .clone()
+            .unwrap_or_else(|| default_tun_name.to_string());
+        let ue_cidr = cfg.ue_ipv4_cidr()?;
+        let tun_ip = tun_interface_ipv4(ue_cidr);
+        let tun_cfg = TunConfig::new(tun_name.clone(), ue_cidr, cfg.s1_u.mtu);
+        let tun_backend = PlatformTunBackend::new(tun_cfg)?;
+        match tun_backend.open() {
+            Ok(dev) => {
+                info!(
+                    tun_name = dev.name(),
+                    tun_ip = %tun_ip,
+                    cidr = %ue_cidr,
+                    mtu = dev.mtu(),
+                    backend = PlatformTunBackend::backend_name(),
+                    "Opened OS virtual NIC for S1-U TUN bridge"
+                );
+                Some((Arc::from(dev), tun_ip))
+            }
+            Err(err) => {
+                print_tun_open_guidance(&tun_name, &err);
+                return Err(CliError::Transport(err));
+            }
+        }
+    } else {
+        None
+    };
 
     // 2. Bind S1-MME Userspace SCTP carrier & listener
     let sctp_cfg = UserspaceSctpConfig {
@@ -626,6 +940,7 @@ async fn cmd_run(args: &RunArgs) -> Result<(), CliError> {
         ..UserspaceSctpConfig::default()
     };
 
+    let npcap_summary = npcap_cfg.clone();
     let carrier: Arc<dyn IpPacketCarrier> = match resolved_backend {
         CliSctpBackend::UdpEncap => Arc::new(UdpEncapCarrier::bind(requested_s1mme_bind).await?),
         CliSctpBackend::Raw => {
@@ -640,6 +955,13 @@ async fn cmd_run(args: &RunArgs) -> Result<(), CliError> {
                 }
             };
             Arc::new(RawSocketCarrier::bind(v4)?)
+        }
+        CliSctpBackend::Npcap => {
+            let ncfg = npcap_cfg.ok_or_else(|| CliError::InvalidArg {
+                arg: "--sctp-backend",
+                reason: "internal error: missing NpcapCarrierConfig".to_string(),
+            })?;
+            Arc::new(NpcapCarrier::open(ncfg)?)
         }
     };
     let listener = UserspaceSctpListener::bind(carrier, sctp_cfg)?;
@@ -658,8 +980,23 @@ async fn cmd_run(args: &RunArgs) -> Result<(), CliError> {
     let engine = MmeEngine::new(cfg.clone(), subscribers, Arc::clone(&gtpu))?;
     attach_gtpu_pcap_mirror(&gtpu, Arc::clone(engine.pcap()));
 
-    // 4. Spawn S1-MME signaling loop and Control API / Web UI / Metrics server
+    // 4. Spawn S1-MME signaling loop, optional TUN bridge, and Control API / Web UI / Metrics server
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let tun_banner = opened_tun.as_ref().map(|(dev, ip)| {
+        format!(
+            "enabled (name='{}', ip={}, mtu={}, backend={})",
+            dev.name(),
+            ip,
+            dev.mtu(),
+            PlatformTunBackend::backend_name()
+        )
+    });
+    let tun_handles = if let Some((tun_dev, _)) = opened_tun {
+        spawn_tun_device_bridge(&gtpu, tun_dev, shutdown_rx.clone())
+    } else {
+        Vec::new()
+    };
 
     let (actual_api_addr, mut api_handle) = spawn_api_server(
         Arc::clone(&engine),
@@ -702,10 +1039,31 @@ async fn cmd_run(args: &RunArgs) -> Result<(), CliError> {
     println!("  Web UI       : {web_ui_str}");
     println!("  Metrics      : http://{api_host}/metrics");
     println!("  WebSocket    : ws://{api_host}/api/v1/ws/events");
-    println!("  S1-MME       : {actual_s1mme_addr} (backend={resolved_backend})");
+    println!(
+        "  S1-MME       : {actual_s1mme_addr} (carrier={resolved_backend}, health={})",
+        cfg.s1_mme.sctp_backend
+    );
+    if let Some(ref ncfg) = npcap_summary {
+        println!(
+            "  Npcap L2     : iface='{}' | virtual_ip={} | mac={} | vlan={} | gw={}",
+            ncfg.interface_name,
+            ncfg.virtual_ip,
+            ncfg.effective_virtual_mac(),
+            ncfg.vlan_id
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            ncfg.effective_gateway_ip()
+                .map(|g| g.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+        );
+    }
     println!(
         "  S1-U         : {actual_s1u_addr} (UE CIDR={}, MTU={})",
         cfg.s1_u.ue_ipv4_cidr, cfg.s1_u.mtu
+    );
+    println!(
+        "  TUN Bridge   : {}",
+        tun_banner.as_deref().unwrap_or("disabled (--enable-tun false)")
     );
     println!(
         "  PCAP Dir     : {} (gtpu_mode={})",
@@ -720,6 +1078,8 @@ async fn cmd_run(args: &RunArgs) -> Result<(), CliError> {
         s1_mme = %actual_s1mme_addr,
         s1_u = %actual_s1u_addr,
         backend = %resolved_backend,
+        health_backend = %cfg.s1_mme.sctp_backend,
+        enable_tun = cfg.s1_u.enable_tun,
         web_ui = cfg.api.enable_web_ui,
         "MME simulator runtime started"
     );
@@ -782,6 +1142,9 @@ async fn cmd_run(args: &RunArgs) -> Result<(), CliError> {
     }
 
     gtpu.shutdown().await;
+    for handle in tun_handles {
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
     info!("MME simulator shutdown complete");
     println!("MME simulator stopped cleanly.");
     Ok(())
@@ -1189,6 +1552,7 @@ async fn main() -> ExitCode {
         Commands::Codec(codec) => match &codec.command {
             CodecCommands::Decode(args) => cmd_codec_decode(args),
         },
+        Commands::ListAdapters(args) => cmd_list_adapters(args),
         Commands::DumpTsharkMatrix(args) => cmd_dump_tshark_matrix(args).await,
     };
 
@@ -1383,12 +1747,193 @@ mod tests {
     }
 
     #[test]
+    fn list_adapters_and_run_npcap_tun_args_parse() {
+        let la_cli = Cli::try_parse_from(["mme-sim", "list-adapters", "--json"])
+            .expect("list-adapters --json should parse");
+        match la_cli.command {
+            Commands::ListAdapters(args) => assert!(args.json),
+            other => panic!("unexpected command variant: {other:?}"),
+        }
+
+        let npcap_cli = Cli::try_parse_from([
+            "mme-sim",
+            "run",
+            "--sctp-backend",
+            "npcap",
+            "--npcap-iface",
+            r"\Device\NPF_{11111111-2222-3333-4444-555555555555}",
+            "--virtual-ip",
+            "192.168.100.10",
+            "--vlan-id",
+            "100",
+            "--virtual-mac",
+            "02:4d:4d:45:00:99",
+            "--gateway-ip",
+            "192.168.100.1",
+            "--enable-tun",
+            "true",
+        ])
+        .expect("run with npcap + tun flags should parse");
+
+        match npcap_cli.command {
+            Commands::Run(args) => {
+                assert_eq!(args.sctp_backend, Some(CliSctpBackend::Npcap));
+                assert_eq!(
+                    args.npcap_iface.as_deref(),
+                    Some(r"\Device\NPF_{11111111-2222-3333-4444-555555555555}")
+                );
+                assert_eq!(args.virtual_ip, Some(Ipv4Addr::new(192, 168, 100, 10)));
+                assert_eq!(args.vlan_id, Some(100));
+                assert_eq!(
+                    args.virtual_mac,
+                    Some(MacAddr([0x02, 0x4D, 0x4D, 0x45, 0x00, 0x99]))
+                );
+                assert_eq!(args.gateway_ip, Some(Ipv4Addr::new(192, 168, 100, 1)));
+                assert_eq!(args.enable_tun, Some(true));
+
+                // Verify backend resolution synchronizes cfg.s1_mme cleanly
+                let mut cfg = MmeConfig::from_toml_str(
+                    r#"
+[mme]
+name = "mme-test"
+plmn = { mcc = "001", mnc = "01" }
+mmegi = 32768
+mmec = 1
+supported_tacs = [1]
+
+[s1_mme]
+bind_addr = "0.0.0.0"
+port = 36412
+sctp_backend = "userspace_raw"
+
+[s1_u]
+bind_addr = "0.0.0.0"
+port = 2152
+ue_ipv4_cidr = "10.45.0.0/16"
+dns_primary = "8.8.8.8"
+mtu = 1400
+enable_tun = false
+
+[security]
+ciphering_order = ["EEA2"]
+integrity_order = ["EIA2"]
+
+[api]
+bind_addr = "127.0.0.1:8080"
+
+[pcap]
+enabled = false
+
+[subscribers]
+file = "config/subscribers.csv"
+"#,
+                )
+                .expect("sample config");
+
+                let bind = SocketAddr::new(cfg.s1_mme.bind_addr, cfg.s1_mme.port);
+                let (backend, ncfg) = resolve_s1mme_backend_and_config(&args, &mut cfg, bind)
+                    .expect("npcap backend resolution should succeed");
+                assert_eq!(backend, CliSctpBackend::Npcap);
+                assert_eq!(cfg.s1_mme.sctp_backend, SctpBackend::UserspaceNpcap);
+                assert!(cfg.validate().is_ok());
+
+                let ncfg = ncfg.expect("NpcapCarrierConfig should be present");
+                assert_eq!(ncfg.virtual_ip, IpAddr::V4(Ipv4Addr::new(192, 168, 100, 10)));
+                assert_eq!(ncfg.vlan_id, Some(100));
+                assert_eq!(ncfg.effective_virtual_mac(), MacAddr([0x02, 0x4D, 0x4D, 0x45, 0x00, 0x99]));
+                assert_eq!(ncfg.effective_gateway_ip(), Some(Ipv4Addr::new(192, 168, 100, 1)));
+                assert_eq!(ncfg.local_port, 36412);
+            }
+            other => panic!("unexpected command variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_backend_updates_config_for_udp_encap_and_rejects_incomplete_npcap() {
+        let base_toml = r#"
+[mme]
+name = "mme-test"
+plmn = { mcc = "001", mnc = "01" }
+mmegi = 32768
+mmec = 1
+supported_tacs = [1]
+
+[s1_mme]
+bind_addr = "0.0.0.0"
+port = 36412
+sctp_backend = "userspace_raw"
+
+[s1_u]
+bind_addr = "0.0.0.0"
+port = 2152
+ue_ipv4_cidr = "10.45.0.0/16"
+dns_primary = "8.8.8.8"
+mtu = 1400
+enable_tun = false
+
+[security]
+ciphering_order = ["EEA2"]
+integrity_order = ["EIA2"]
+
+[api]
+bind_addr = "127.0.0.1:8080"
+
+[pcap]
+enabled = false
+
+[subscribers]
+file = "config/subscribers.csv"
+"#;
+
+        // udp-encap must update cfg.s1_mme.sctp_backend away from userspace_raw
+        let udp_cli = Cli::try_parse_from(["mme-sim", "run", "--sctp-backend", "udp-encap"])
+            .expect("parse udp-encap");
+        if let Commands::Run(args) = udp_cli.command {
+            let mut cfg = MmeConfig::from_toml_str(base_toml).expect("cfg");
+            let bind = SocketAddr::new(cfg.s1_mme.bind_addr, cfg.s1_mme.port);
+            let (backend, ncfg) =
+                resolve_s1mme_backend_and_config(&args, &mut cfg, bind).expect("resolve udp-encap");
+            assert_eq!(backend, CliSctpBackend::UdpEncap);
+            assert!(ncfg.is_none());
+            assert_eq!(cfg.s1_mme.sctp_backend, SctpBackend::Memory);
+        } else {
+            panic!("expected Run");
+        }
+
+        // npcap without --npcap-iface must fail with actionable InvalidArg error
+        let bad_npcap = Cli::try_parse_from(["mme-sim", "run", "--sctp-backend", "npcap"])
+            .expect("parse npcap");
+        if let Commands::Run(args) = bad_npcap.command {
+            let mut cfg = MmeConfig::from_toml_str(base_toml).expect("cfg");
+            let bind = SocketAddr::new(cfg.s1_mme.bind_addr, cfg.s1_mme.port);
+            let err = resolve_s1mme_backend_and_config(&args, &mut cfg, bind)
+                .expect_err("npcap without --npcap-iface must fail");
+            assert!(
+                err.to_string().contains("list-adapters"),
+                "error should mention list-adapters: {err}"
+            );
+        } else {
+            panic!("expected Run");
+        }
+    }
+
+    #[test]
     fn codec_decode_handles_all_four_layers_from_tshark_matrix() {
         let matrix = build_tshark_matrix().expect("build_tshark_matrix should succeed");
-        assert!(matrix.s1ap.len() >= 21, "expected >= 21 S1AP vectors");
-        assert!(matrix.nas.len() >= 15, "expected >= 15 NAS vectors");
-        assert!(matrix.gtpu.len() >= 8, "expected >= 8 GTP-U vectors");
-        assert!(matrix.sctp.len() >= 13, "expected >= 13 SCTP vectors");
+        assert_eq!(matrix.s1ap.len(), 59, "expected exactly 59 S1AP vectors");
+        let distinct_s1ap: std::collections::HashSet<(u8, u8)> = matrix
+            .s1ap
+            .iter()
+            .map(|v| (v.procedure_code, v.pdu_choice))
+            .collect();
+        assert_eq!(
+            distinct_s1ap.len(),
+            52,
+            "expected all 52 distinct S1AP PDU types"
+        );
+        assert_eq!(matrix.nas.len(), 29, "expected 29 NAS vectors");
+        assert_eq!(matrix.gtpu.len(), 8, "expected 8 GTP-U vectors");
+        assert_eq!(matrix.sctp.len(), 13, "expected 13 SCTP vectors");
 
         let s1ap_bytes = parse_flexible_hex(&matrix.s1ap[0].hex).expect("hex");
         let s1ap_json = decode_to_json(CodecLayer::S1ap, &s1ap_bytes).expect("decode s1ap");

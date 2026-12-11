@@ -16,6 +16,7 @@
     paused: false,
     ws: null,
     chartHistory: [], // { dlMbps, ulMbps }
+    flowRateDrafts: {}, // flow_id -> string draft Mbps
   };
 
   const MAX_EVENTS = 300;
@@ -160,7 +161,11 @@
           <td class="mono">${escapeHtml((enb.supported_tacs || []).join(", ") || "-")}</td>
           <td class="mono">${escapeHtml(enb.ue_count)}</td>
           <td>
-            <button class="btn btn-danger btn-sm" data-enb-reset="${escapeHtml(enb.enb_id)}">S1 Reset</button>
+            <div class="btn-row" style="margin-top:0">
+              <button class="btn btn-ghost btn-sm" data-enb-reset="${escapeHtml(enb.enb_id)}">S1 Reset</button>
+              <button class="btn btn-ghost btn-sm" data-enb-disconnect="${escapeHtml(enb.enb_id)}" data-abort="false">Disconnect</button>
+              <button class="btn btn-danger btn-sm" data-enb-disconnect="${escapeHtml(enb.enb_id)}" data-abort="true">Abort</button>
+            </div>
           </td>
         </tr>`;
       })
@@ -231,6 +236,7 @@
           <td class="mono">${bearersText}</td>
           <td>
             <div class="btn-row" style="margin-top:0">
+              <button class="btn btn-primary btn-sm" data-ue-add-bearer="${escapeHtml(ue.imsi)}">+ Bearer</button>
               <button class="btn btn-ghost btn-sm" data-ue-action="paging" data-imsi="${escapeHtml(ue.imsi)}">Paging</button>
               <button class="btn btn-ghost btn-sm" data-ue-action="release-context" data-imsi="${escapeHtml(ue.imsi)}">Release</button>
               <button class="btn btn-danger btn-sm" data-ue-action="detach" data-imsi="${escapeHtml(ue.imsi)}">Detach</button>
@@ -336,24 +342,55 @@
     $("flow-count-badge").textContent = state.flows.length;
     const tbody = $("flows-tbody");
     if (!state.flows.length) {
-      tbody.innerHTML = `<tr><td colspan="10" class="empty">No active traffic flows</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="11" class="empty">No active traffic flows</td></tr>`;
       return;
     }
+
+    const existingRows = [...tbody.querySelectorAll("tr[data-flow-row]")];
+    const sameFlowSet =
+      existingRows.length === state.flows.length &&
+      existingRows.every((row, idx) => row.dataset.flowRow === String(state.flows[idx].flow_id));
+
+    if (sameFlowSet) {
+      state.flows.forEach((f, idx) => {
+        const row = existingRows[idx];
+        const totalExpected = Number(f.rx_packets || 0) + Number(f.lost_packets || 0);
+        const lossPct = totalExpected > 0 ? ((f.lost_packets / totalExpected) * 100).toFixed(2) : "0.00";
+        const rtt = f.avg_rtt_us >= 1000 ? `${(f.avg_rtt_us / 1000).toFixed(2)} ms` : `${Number(f.avg_rtt_us || 0).toFixed(1)} us`;
+        row.querySelector('[data-cell="dl"]').textContent = formatBps(f.dl_bps);
+        row.querySelector('[data-cell="ul"]').textContent = formatBps(f.ul_bps);
+        row.querySelector('[data-cell="tx"]').textContent = String(f.tx_packets);
+        row.querySelector('[data-cell="rx"]').textContent = String(f.rx_packets);
+        row.querySelector('[data-cell="loss"]').textContent = `${lossPct}% (${f.lost_packets})`;
+        row.querySelector('[data-cell="ooo"]').textContent = `${f.out_of_order_packets} / ${f.duplicate_packets}`;
+        row.querySelector('[data-cell="rtt"]').textContent = rtt;
+        row.querySelector('[data-cell="sw"]').textContent = String(f.tunnel_switches);
+      });
+      return;
+    }
+
     tbody.innerHTML = state.flows
       .map((f) => {
         const totalExpected = Number(f.rx_packets || 0) + Number(f.lost_packets || 0);
         const lossPct = totalExpected > 0 ? ((f.lost_packets / totalExpected) * 100).toFixed(2) : "0.00";
         const rtt = f.avg_rtt_us >= 1000 ? `${(f.avg_rtt_us / 1000).toFixed(2)} ms` : `${Number(f.avg_rtt_us || 0).toFixed(1)} us`;
-        return `<tr>
+        const draft = state.flowRateDrafts[f.flow_id] ?? "";
+        return `<tr data-flow-row="${escapeHtml(f.flow_id)}">
           <td class="mono">#${escapeHtml(f.flow_id)}</td>
-          <td class="mono accent-cyan">${escapeHtml(formatBps(f.dl_bps))}</td>
-          <td class="mono accent-purple">${escapeHtml(formatBps(f.ul_bps))}</td>
-          <td class="mono">${escapeHtml(f.tx_packets)}</td>
-          <td class="mono">${escapeHtml(f.rx_packets)}</td>
-          <td class="mono">${escapeHtml(lossPct)}% (${escapeHtml(f.lost_packets)})</td>
-          <td class="mono">${escapeHtml(f.out_of_order_packets)} / ${escapeHtml(f.duplicate_packets)}</td>
-          <td class="mono">${escapeHtml(rtt)}</td>
-          <td class="mono">${escapeHtml(f.tunnel_switches)}</td>
+          <td class="mono accent-cyan" data-cell="dl">${escapeHtml(formatBps(f.dl_bps))}</td>
+          <td class="mono accent-purple" data-cell="ul">${escapeHtml(formatBps(f.ul_bps))}</td>
+          <td class="mono" data-cell="tx">${escapeHtml(f.tx_packets)}</td>
+          <td class="mono" data-cell="rx">${escapeHtml(f.rx_packets)}</td>
+          <td class="mono" data-cell="loss">${escapeHtml(lossPct)}% (${escapeHtml(f.lost_packets)})</td>
+          <td class="mono" data-cell="ooo">${escapeHtml(f.out_of_order_packets)} / ${escapeHtml(f.duplicate_packets)}</td>
+          <td class="mono" data-cell="rtt">${escapeHtml(rtt)}</td>
+          <td class="mono" data-cell="sw">${escapeHtml(f.tunnel_switches)}</td>
+          <td>
+            <div class="inline-rate-edit">
+              <input type="number" class="input-rate" min="0.1" step="0.5" placeholder="Mbps" value="${escapeHtml(draft)}" data-flow-rate-input="${escapeHtml(f.flow_id)}" />
+              <button class="btn btn-primary btn-sm" type="button" data-flow-rate-apply="${escapeHtml(f.flow_id)}">Set</button>
+            </div>
+          </td>
           <td><button class="btn btn-danger btn-sm" data-flow-stop="${escapeHtml(f.flow_id)}">Stop</button></td>
         </tr>`;
       })
@@ -590,6 +627,13 @@
     }
   });
 
+  document.body.addEventListener("input", (e) => {
+    const rateInput = e.target.closest("[data-flow-rate-input]");
+    if (rateInput) {
+      state.flowRateDrafts[rateInput.dataset.flowRateInput] = rateInput.value;
+    }
+  });
+
   document.body.addEventListener("click", async (e) => {
     const enbReset = e.target.closest("[data-enb-reset]");
     if (enbReset) {
@@ -597,6 +641,37 @@
       try {
         await api("POST", `/api/v1/enbs/${encodeURIComponent(id)}/reset`);
         toast(`S1 Reset sent to ${id}`);
+        refreshAll();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+      return;
+    }
+
+    const enbDisconnect = e.target.closest("[data-enb-disconnect]");
+    if (enbDisconnect) {
+      const id = enbDisconnect.dataset.enbDisconnect;
+      const abort = enbDisconnect.dataset.abort !== "false";
+      try {
+        await api("POST", `/api/v1/enbs/${encodeURIComponent(id)}/disconnect`, { abort });
+        toast(`${abort ? "SCTP Abort" : "SCTP Shutdown"} sent to ${id}`);
+        refreshAll();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+      return;
+    }
+
+    const ueAddBearer = e.target.closest("[data-ue-add-bearer]");
+    if (ueAddBearer) {
+      const imsi = ueAddBearer.dataset.ueAddBearer;
+      const qci = Number($("ue-bearer-qci")?.value || 1);
+      const body = qci === 1
+        ? { qci, gbr_dl: 64000, gbr_ul: 64000, mbr_dl: 128000, mbr_ul: 128000 }
+        : { qci };
+      try {
+        const res = await api("POST", `/api/v1/ues/${encodeURIComponent(imsi)}/bearers`, body);
+        toast(`Dedicated bearer EBI ${res.ebi} (QCI ${res.qci}) setup sent for ${imsi}`);
         refreshAll();
       } catch (err) {
         toast(err.message, "err");
@@ -663,11 +738,34 @@
       return;
     }
 
+    const flowRateApply = e.target.closest("[data-flow-rate-apply]");
+    if (flowRateApply) {
+      const fid = flowRateApply.dataset.flowRateApply;
+      const input = document.querySelector(`[data-flow-rate-input="${CSS.escape(fid)}"]`);
+      const mbps = Number(input ? input.value : NaN);
+      if (!Number.isFinite(mbps) || mbps <= 0) {
+        toast("Enter a positive rate in Mbps", "err");
+        return;
+      }
+      try {
+        await api("PATCH", `/api/v1/traffic/flows/${encodeURIComponent(fid)}`, {
+          rate_mbps: mbps,
+        });
+        state.flowRateDrafts[fid] = String(mbps);
+        toast(`Updated flow #${fid} live rate to ${mbps} Mbps`);
+        refreshAll();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+      return;
+    }
+
     const flowStop = e.target.closest("[data-flow-stop]");
     if (flowStop) {
       const fid = flowStop.dataset.flowStop;
       try {
         await api("DELETE", `/api/v1/traffic/flows/${encodeURIComponent(fid)}`);
+        delete state.flowRateDrafts[fid];
         toast(`Stopped traffic flow #${fid}`);
         refreshAll();
       } catch (err) {

@@ -10,7 +10,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use mme_common::{
     AuthAlgorithm, CipheringAlgorithm, Ebi, Imsi, IntegrityAlgorithm, MmeConfig, Qci,
@@ -21,7 +21,8 @@ use mme_fault::{FaultRule, FaultRuleStatus};
 use mme_gtpu::{FlowStatsSnapshot, RateMode, TrafficFlowConfig, TrafficProtocol};
 use mme_nas::EmmCause;
 use mme_pcap::{PcapGtpuMode, PcapSessionInfo, PcapStats};
-use mme_s1ap::{Cause, CauseRadioNetwork};
+use mme_s1ap::ies::{MAX_BIT_RATE, MAX_EXTENDED_BIT_RATE};
+use mme_s1ap::{Cause, CauseNas, CauseRadioNetwork, OverloadAction, UeAggregateMaximumBitrate};
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +71,12 @@ pub fn build_router(engine: Arc<MmeEngine>, enable_web_ui: bool) -> Router {
         // eNBs
         .route("/api/v1/enbs", get(list_enbs))
         .route("/api/v1/enbs/:enb_id/reset", post(reset_enb))
+        .route("/api/v1/enbs/:enb_id/disconnect", post(disconnect_enb))
+        .route(
+            "/api/v1/enbs/:enb_id/config-update",
+            post(trigger_enb_config_update),
+        )
+        .route("/api/v1/enbs/:enb_id/overload", post(trigger_enb_overload))
         // UEs & Active Signaling
         .route("/api/v1/ues", get(list_ues))
         .route("/api/v1/ues/:imsi", get(get_ue))
@@ -78,6 +85,15 @@ pub fn build_router(engine: Arc<MmeEngine>, enable_web_ui: bool) -> Router {
         .route(
             "/api/v1/ues/:imsi/release-context",
             post(trigger_ue_release_context),
+        )
+        .route("/api/v1/ues/:imsi/bearers", post(create_dedicated_bearer))
+        .route(
+            "/api/v1/ues/:imsi/bearers/:ebi",
+            patch(modify_ue_bearer).delete(release_ue_bearer),
+        )
+        .route(
+            "/api/v1/ues/:imsi/modify-context",
+            post(trigger_ue_modify_context),
         )
         // Fault Injection Rules
         .route(
@@ -93,7 +109,10 @@ pub fn build_router(engine: Arc<MmeEngine>, enable_web_ui: bool) -> Router {
             "/api/v1/traffic/flows",
             get(list_traffic_flows).post(start_traffic_flow),
         )
-        .route("/api/v1/traffic/flows/:flow_id", delete(stop_traffic_flow))
+        .route(
+            "/api/v1/traffic/flows/:flow_id",
+            patch(update_traffic_flow).delete(stop_traffic_flow),
+        )
         // PCAPNG Sessions
         .route(
             "/api/v1/pcap/sessions",
@@ -336,6 +355,135 @@ async fn reset_enb(
     }))
 }
 
+/// Optional request body for `POST /api/v1/enbs/:enb_id/disconnect`.
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct DisconnectEnbRequest {
+    /// If `true` (default), forcefully sends SCTP `ABORT`; if `false`, performs a graceful `SHUTDOWN`.
+    #[serde(default)]
+    pub abort: Option<bool>,
+    /// Optional mode alias (`"abort"` vs `"shutdown"` / `"graceful"`) matching `MmeClient.disconnect_enb`.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Optional SCTP abort cause hex (accepted for forward compatibility).
+    #[serde(default)]
+    pub cause_hex: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct DisconnectEnbResponse {
+    enb_id: String,
+    abort: bool,
+    mode: &'static str,
+    action: &'static str,
+}
+
+async fn disconnect_enb(
+    State(state): State<AppState>,
+    Path(enb_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<ApiResponse<DisconnectEnbResponse>>> {
+    let req: DisconnectEnbRequest = parse_optional_json(&body)?;
+    let abort = match req.abort {
+        Some(v) => v,
+        None => match req
+            .mode
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("") | Some("abort") => true,
+            Some("shutdown") | Some("graceful") => false,
+            Some(other) => {
+                return Err(ApiError::BadRequest(format!(
+                    "unsupported disconnect mode '{other}' (expected 'abort' or 'shutdown')"
+                )));
+            }
+        },
+    };
+    state.engine.disconnect_enb(&enb_id, abort).await?;
+    Ok(ApiResponse::ok(DisconnectEnbResponse {
+        enb_id,
+        abort,
+        mode: if abort { "abort" } else { "shutdown" },
+        action: if abort { "aborted" } else { "shutdown_sent" },
+    }))
+}
+
+async fn trigger_enb_config_update(
+    State(state): State<AppState>,
+    Path(enb_id): Path<String>,
+) -> ApiResult<Json<ApiResponse<EnbActionResponse>>> {
+    state
+        .engine
+        .trigger_mme_configuration_update(&enb_id)
+        .await?;
+    Ok(ApiResponse::ok(EnbActionResponse {
+        enb_id,
+        action: "config_update_sent",
+    }))
+}
+
+/// Request body for `POST /api/v1/enbs/:enb_id/overload`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OverloadEnbRequest {
+    /// When `true`, sends S1AP `OverloadStart`; when `false`, sends S1AP `OverloadStop`.
+    pub active: bool,
+    /// Optional TS 36.413 `OverloadAction` snake_case identifier (used when `active == true`).
+    #[serde(default)]
+    pub overload_action: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct OverloadEnbResponse {
+    enb_id: String,
+    active: bool,
+    action: &'static str,
+}
+
+fn parse_overload_action(raw: &str) -> ApiResult<OverloadAction> {
+    let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match normalized.as_str() {
+        "reject_rrc_cr_non_emergency_mo_dt" => Ok(OverloadAction::RejectRrcCrNonEmergencyMoDt),
+        "reject_rrc_cr_signalling" => Ok(OverloadAction::RejectRrcCrSignalling),
+        "permit_emergency_sessions_and_mobile_terminated_services_only" => {
+            Ok(OverloadAction::PermitEmergencySessionsAndMobileTerminatedServicesOnly)
+        }
+        "permit_high_priority_sessions_and_mobile_terminated_services_only" => {
+            Ok(OverloadAction::PermitHighPrioritySessionsAndMobileTerminatedServicesOnly)
+        }
+        "reject_delay_tolerant_access" => Ok(OverloadAction::RejectDelayTolerantAccess),
+        other => Err(ApiError::BadRequest(format!(
+            "unsupported overload_action '{other}'"
+        ))),
+    }
+}
+
+async fn trigger_enb_overload(
+    State(state): State<AppState>,
+    Path(enb_id): Path<String>,
+    Json(req): Json<OverloadEnbRequest>,
+) -> ApiResult<Json<ApiResponse<OverloadEnbResponse>>> {
+    if req.active {
+        let action = match req.overload_action.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => parse_overload_action(raw)?,
+            _ => OverloadAction::RejectRrcCrNonEmergencyMoDt,
+        };
+        state.engine.trigger_overload_start(&enb_id, action).await?;
+        Ok(ApiResponse::ok(OverloadEnbResponse {
+            enb_id,
+            active: true,
+            action: "overload_start_sent",
+        }))
+    } else {
+        state.engine.trigger_overload_stop(&enb_id).await?;
+        Ok(ApiResponse::ok(OverloadEnbResponse {
+            enb_id,
+            active: false,
+            action: "overload_stop_sent",
+        }))
+    }
+}
+
 // ============================================================================
 // UE & Active Signaling Handlers
 // ============================================================================
@@ -424,6 +572,181 @@ async fn trigger_ue_release_context(
     Ok(ApiResponse::ok(UeActionResponse {
         imsi: imsi.to_string(),
         action: "release_context_sent",
+    }))
+}
+
+/// Request body for `POST /api/v1/ues/:imsi/bearers`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateDedicatedBearerRequest {
+    pub qci: u8,
+    #[serde(default)]
+    pub gbr_dl: Option<u64>,
+    #[serde(default)]
+    pub gbr_ul: Option<u64>,
+    #[serde(default)]
+    pub mbr_dl: Option<u64>,
+    #[serde(default)]
+    pub mbr_ul: Option<u64>,
+    #[serde(default, alias = "arp")]
+    pub arp_priority: Option<u8>,
+    #[serde(default)]
+    pub tft: Option<serde_json::Value>,
+}
+
+/// Response body for `POST /api/v1/ues/:imsi/bearers`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DedicatedBearerResponse {
+    pub ebi: u8,
+    pub qci: u8,
+}
+
+async fn create_dedicated_bearer(
+    State(state): State<AppState>,
+    Path(imsi_path): Path<String>,
+    Json(req): Json<CreateDedicatedBearerRequest>,
+) -> ApiResult<Json<ApiResponse<DedicatedBearerResponse>>> {
+    let imsi = Imsi::new(&imsi_path)?;
+    let qci = Qci::new(req.qci)?;
+    let ebi = state
+        .engine
+        .trigger_dedicated_bearer_setup(
+            &imsi,
+            qci,
+            req.gbr_dl,
+            req.gbr_ul,
+            req.mbr_dl,
+            req.mbr_ul,
+        )
+        .await?;
+    Ok(ApiResponse::ok(DedicatedBearerResponse {
+        ebi: ebi.value(),
+        qci: qci.value(),
+    }))
+}
+
+/// Request body for `PATCH /api/v1/ues/:imsi/bearers/:ebi`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModifyBearerRequest {
+    pub qci: u8,
+    #[serde(default)]
+    pub gbr_dl: Option<u64>,
+    #[serde(default)]
+    pub gbr_ul: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct BearerActionResponse {
+    imsi: String,
+    ebi: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    qci: Option<u8>,
+    action: &'static str,
+}
+
+async fn modify_ue_bearer(
+    State(state): State<AppState>,
+    Path((imsi_path, ebi_val)): Path<(String, u8)>,
+    Json(req): Json<ModifyBearerRequest>,
+) -> ApiResult<Json<ApiResponse<BearerActionResponse>>> {
+    let imsi = Imsi::new(&imsi_path)?;
+    let ebi = Ebi::new(ebi_val)?;
+    let qci = Qci::new(req.qci)?;
+    state
+        .engine
+        .trigger_bearer_modify(&imsi, ebi, qci, req.gbr_dl, req.gbr_ul)
+        .await?;
+    Ok(ApiResponse::ok(BearerActionResponse {
+        imsi: imsi.to_string(),
+        ebi: ebi.value(),
+        qci: Some(qci.value()),
+        action: "bearer_modify_sent",
+    }))
+}
+
+/// Optional request body for `DELETE /api/v1/ues/:imsi/bearers/:ebi`.
+#[derive(Debug, Default, Deserialize)]
+struct ReleaseBearerRequest {
+    #[serde(default)]
+    cause: Option<Cause>,
+}
+
+async fn release_ue_bearer(
+    State(state): State<AppState>,
+    Path((imsi_path, ebi_val)): Path<(String, u8)>,
+    body: Bytes,
+) -> ApiResult<Json<ApiResponse<BearerActionResponse>>> {
+    let imsi = Imsi::new(&imsi_path)?;
+    let ebi = Ebi::new(ebi_val)?;
+    let req: ReleaseBearerRequest = parse_optional_json(&body)?;
+    let cause = req.cause.unwrap_or(Cause::Nas(CauseNas::NormalRelease));
+    state
+        .engine
+        .trigger_bearer_release(&imsi, ebi, cause)
+        .await?;
+    Ok(ApiResponse::ok(BearerActionResponse {
+        imsi: imsi.to_string(),
+        ebi: ebi.value(),
+        qci: None,
+        action: "bearer_release_sent",
+    }))
+}
+
+/// Request body for `POST /api/v1/ues/:imsi/modify-context`.
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct ModifyUeContextRequest {
+    #[serde(default)]
+    pub ue_ambr_dl: Option<u64>,
+    #[serde(default)]
+    pub ue_ambr_ul: Option<u64>,
+    #[serde(default)]
+    pub security_key_hex: Option<String>,
+}
+
+fn build_ue_ambr(dl: u64, ul: u64) -> UeAggregateMaximumBitrate {
+    let (base_dl, ext_dl) = if dl > MAX_BIT_RATE {
+        (MAX_BIT_RATE, Some(dl.min(MAX_EXTENDED_BIT_RATE)))
+    } else {
+        (dl, None)
+    };
+    let (base_ul, ext_ul) = if ul > MAX_BIT_RATE {
+        (MAX_BIT_RATE, Some(ul.min(MAX_EXTENDED_BIT_RATE)))
+    } else {
+        (ul, None)
+    };
+    UeAggregateMaximumBitrate::with_extended(base_dl, base_ul, ext_dl, ext_ul)
+}
+
+async fn trigger_ue_modify_context(
+    State(state): State<AppState>,
+    Path(imsi_path): Path<String>,
+    Json(req): Json<ModifyUeContextRequest>,
+) -> ApiResult<Json<ApiResponse<UeActionResponse>>> {
+    let imsi = Imsi::new(&imsi_path)?;
+    let security_key = match req.security_key_hex.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(parse_fixed_hex::<32>(raw).map_err(ApiError::BadRequest)?)
+        }
+        _ => None,
+    };
+
+    let ue_ambr = match (req.ue_ambr_dl, req.ue_ambr_ul) {
+        (None, None) => None,
+        (dl_opt, ul_opt) => {
+            let sub = state.engine.hss().get(&imsi);
+            let dl = dl_opt.unwrap_or_else(|| sub.as_ref().map_or(default_ambr_dl(), |s| s.ue_ambr_dl));
+            let ul = ul_opt.unwrap_or_else(|| sub.as_ref().map_or(default_ambr_ul(), |s| s.ue_ambr_ul));
+            Some(build_ue_ambr(dl, ul))
+        }
+    };
+
+    state
+        .engine
+        .trigger_ue_context_modification(&imsi, ue_ambr, security_key)
+        .await?;
+
+    Ok(ApiResponse::ok(UeActionResponse {
+        imsi: imsi.to_string(),
+        action: "modify_context_sent",
     }))
 }
 
@@ -668,6 +991,74 @@ fn resolve_target_ul_teid(
     Err(ApiError::NotFound(format!(
         "no active S1-U tunnel found for IMSI '{imsi}'"
     )))
+}
+
+/// Request body for `PATCH /api/v1/traffic/flows/:flow_id`.
+///
+/// Accepts either an explicit [`RateMode`] (`rate_mode`) or a convenience `rate_mbps` float
+/// (converted cleanly to `RateMode::Cbr { bps }`), matching `MmeClient.update_traffic_flow`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateTrafficFlowRequest {
+    #[serde(default)]
+    pub rate_mode: Option<RateMode>,
+    #[serde(default)]
+    pub rate_mbps: Option<f64>,
+}
+
+/// Response body for `PATCH /api/v1/traffic/flows/:flow_id`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateTrafficFlowResponse {
+    pub rate_mode: RateMode,
+    #[serde(flatten)]
+    pub stats: FlowStatsSnapshot,
+}
+
+async fn update_traffic_flow(
+    State(state): State<AppState>,
+    Path(flow_id): Path<u32>,
+    Json(req): Json<UpdateTrafficFlowRequest>,
+) -> ApiResult<Json<ApiResponse<UpdateTrafficFlowResponse>>> {
+    let new_rate = match (req.rate_mode, req.rate_mbps) {
+        (Some(mode), _) => mode,
+        (None, Some(mbps)) => {
+            if !mbps.is_finite() || mbps <= 0.0 {
+                return Err(ApiError::BadRequest(format!(
+                    "rate_mbps must be a finite positive number, got {mbps}"
+                )));
+            }
+            let bps_f64 = (mbps * 1_000_000.0).round();
+            if bps_f64 < 1.0 || bps_f64 > u64::MAX as f64 {
+                return Err(ApiError::BadRequest(format!(
+                    "rate_mbps {mbps} is out of supported bps range"
+                )));
+            }
+            RateMode::Cbr {
+                bps: bps_f64 as u64,
+            }
+        }
+        (None, None) => {
+            return Err(ApiError::BadRequest(
+                "either 'rate_mode' or 'rate_mbps' must be specified".to_string(),
+            ));
+        }
+    };
+
+    state.engine.gtpu().update_flow_rate(flow_id, new_rate)?;
+    let stats = state
+        .engine
+        .gtpu()
+        .flow_stats(flow_id)
+        .ok_or_else(|| ApiError::NotFound(format!("traffic flow {flow_id} not found")))?;
+    let rate_mode = state
+        .engine
+        .gtpu()
+        .flow_rate_mode(flow_id)
+        .unwrap_or(new_rate);
+
+    Ok(ApiResponse::ok(UpdateTrafficFlowResponse {
+        rate_mode,
+        stats,
+    }))
 }
 
 async fn stop_traffic_flow(

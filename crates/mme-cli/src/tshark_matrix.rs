@@ -37,20 +37,36 @@ use mme_nas::{
 };
 use mme_pcap::{PcapGtpuMode, PcapSessionManager, PcapStats};
 use mme_s1ap::{
-    Cause, CauseMisc, CauseNas, CauseProtocol, CauseRadioNetwork, CauseTransport, CnDomain,
-    Criticality, CriticalityDiagnostics, CriticalityDiagnosticsIeItem, DownlinkNasTransport,
-    ERabItem, ERabLevelQosParameters, ERabModificationConfirm, ERabModificationIndication,
-    ERabModifyItemBearerModConf, ERabSetupItemCtxtSuRes, ERabToBeModifiedItemBearerModInd,
-    ERabToBeSetupItemCtxtSuReq, ERabToBeSwitchedDlItem, ERabToBeSwitchedUlItem, EnbId,
-    ErrorIndication, EutranCgi, ForbiddenInterRats, ForbiddenTaItem, GbrQosInfo, GlobalEnbId,
-    GtpTeid, Gummei, HandoverRestrictionList, InitialContextSetupFailure,
-    InitialContextSetupRequest, InitialContextSetupResponse, InitialUeMessage,
-    NasPdu as S1apNasPdu, NrUeSecurityCapabilities, Paging, PagingDrx, PathSwitchRequest,
-    PathSwitchRequestAcknowledge, PduChoice, ProcedureCode, Reset, ResetAcknowledge, ResetType,
-    RrcEstablishmentCause, S1SetupFailure, S1SetupRequest, S1SetupResponse, S1apPdu,
-    SecurityContext, SecurityKey, ServedGummeiItem, SupportedTaItem, TimeToWait,
-    TransportLayerAddress, TriggeringMessage, TypeOfError, UeAggregateMaximumBitrate,
-    UeAssociatedLogicalS1ConnectionItem, UeCapabilityInfoIndication, UeContextReleaseCommand,
+    BearersSubjectToStatusTransferItem, Cause, CauseMisc, CauseNas, CauseProtocol,
+    CauseRadioNetwork, CauseTransport, CellSize, CnDomain, CountValue, Criticality,
+    CriticalityDiagnostics, CriticalityDiagnosticsIeItem, DownlinkNasTransport, ERabAdmittedItem,
+    ERabDataForwardingItem, ERabFailedToSetupItemHoReqAck, ERabItem, ERabLevelQosParameters,
+    ERabModificationConfirm, ERabModificationIndication, ERabModifyItemBearerModConf,
+    ERabModifyItemBearerModRes, ERabModifyRequest, ERabModifyResponse, ERabReleaseCommand,
+    ERabReleaseIndication, ERabReleaseItemBearerRelComp, ERabReleaseResponse,
+    ERabSetupItemBearerSuRes, ERabSetupItemCtxtSuRes, ERabSetupRequest, ERabSetupResponse,
+    ERabToBeModifiedItemBearerModInd, ERabToBeModifiedItemBearerModReq,
+    ERabToBeSetupItemBearerSuReq, ERabToBeSetupItemCtxtSuReq, ERabToBeSetupItemHoReq,
+    ERabToBeSwitchedDlItem, ERabToBeSwitchedUlItem, ERabUsageReportItem, EnbConfigurationUpdate,
+    EnbConfigurationUpdateAcknowledge, EnbConfigurationUpdateFailure, EnbId, EnbStatusTransfer,
+    EnbStatusTransferTransparentContainer, ErrorIndication, EutranCgi, ForbiddenInterRats,
+    ForbiddenTaItem, GbrQosInfo, GlobalEnbId, GtpTeid, Gummei, HandoverCancel,
+    HandoverCancelAcknowledge, HandoverCommand, HandoverFailure, HandoverFlag, HandoverNotify,
+    HandoverPreparationFailure, HandoverRequest, HandoverRequestAcknowledge, HandoverRequired,
+    HandoverRestrictionList, HandoverType, InitialContextSetupFailure, InitialContextSetupRequest,
+    InitialContextSetupResponse, InitialUeMessage, LastVisitedEutranCellInfo,
+    MmeConfigurationUpdate, MmeConfigurationUpdateAcknowledge, MmeConfigurationUpdateFailure,
+    MmeStatusTransfer, NasNonDeliveryIndication, NasPdu as S1apNasPdu, NrUeSecurityCapabilities,
+    OverloadAction, OverloadResponse, OverloadStart, OverloadStop, Paging, PagingDrx,
+    PathSwitchRequest, PathSwitchRequestAcknowledge, PduChoice, ProcedureCode, ProtocolIeId, Reset,
+    ResetAcknowledge, ResetType, RrcEstablishmentCause, S1SetupFailure, S1SetupRequest,
+    S1SetupResponse, S1apPdu, SecondaryRatDataUsageReport, SecondaryRatDataUsageReportItem,
+    SecondaryRatType, SecurityContext, SecurityKey, ServedGummeiItem,
+    SourceEnbToTargetEnbTransparentContainer, SupportedTaItem, TargetEnbId,
+    TargetEnbToSourceEnbTransparentContainer, TargetId, TimeToWait, TransportLayerAddress,
+    TriggeringMessage, TypeOfError, UeAggregateMaximumBitrate,
+    UeAssociatedLogicalS1ConnectionItem, UeCapabilityInfoIndication, UeContextModificationFailure,
+    UeContextModificationRequest, UeContextModificationResponse, UeContextReleaseCommand,
     UeContextReleaseComplete, UeContextReleaseRequest, UeIdentityIndexValue, UePagingId,
     UeS1apIdPair, UeS1apIds, UeSecurityCapabilities, UplinkNasTransport,
 };
@@ -441,7 +457,7 @@ pub fn build_tshark_matrix() -> Result<TsharkMatrixManifest, MatrixError> {
     .encode()?;
 
     // =========================================================================
-    // 1. S1AP Matrix — All 21 typed PDU structs + EN-DC + Short/LongMacro + 200B Cap
+    // 1. S1AP Matrix — All 52 distinct S1AP PDU types (59 vectors total)
     // =========================================================================
     let mut s1ap = Vec::new();
 
@@ -971,6 +987,659 @@ pub fn build_tshark_matrix() -> Result<TsharkMatrixManifest, MatrixError> {
                 cause: Cause::RadioNetwork(CauseRadioNetwork::UnknownERabId),
             }]),
             e_rabs_to_be_released: None,
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // -------------------------------------------------------------------------
+    // Phase 2 S1AP PDUs (31 distinct PDU types -> 59 total S1AP vectors)
+    // -------------------------------------------------------------------------
+    let eq_plmn = PlmnId::parse("310", "410")?;
+    let qos_volte = ERabLevelQosParameters {
+        qci: 1,
+        arp_priority: 2,
+        pre_emption_capability: true,
+        pre_emption_vulnerability: false,
+        gbr_qos: Some(GbrQosInfo {
+            max_bitrate_dl: 256_000,
+            max_bitrate_ul: 256_000,
+            guaranteed_bitrate_dl: 64_000,
+            guaranteed_bitrate_ul: 64_000,
+        }),
+    };
+    let qos_default = ERabLevelQosParameters {
+        qci: 9,
+        arp_priority: 15,
+        pre_emption_capability: false,
+        pre_emption_vulnerability: true,
+        gbr_qos: None,
+    };
+    let crit_diag_for = |proc_code: ProcedureCode| CriticalityDiagnostics {
+        procedure_code: Some(proc_code.as_u8()),
+        triggering_message: Some(TriggeringMessage::InitiatingMessage),
+        procedure_criticality: Some(Criticality::Reject),
+        ies_criticality_diagnostics: Some(vec![CriticalityDiagnosticsIeItem {
+            ie_criticality: Criticality::Reject,
+            ie_id: ProtocolIeId::Cause.as_u16(),
+            type_of_error: TypeOfError::NotUnderstood,
+        }]),
+    };
+
+    // Valid integrity-protected ESM NAS containers for Dedicated Bearer procedures
+    let esm_act_ded_nas = S1apNasPdu::new(Bytes::from_static(&[
+        0x17, 0x11, 0x22, 0x33, 0x44, 0x01, 0x62, 0x00, 0xC5, 0x05, 0x01, 0x01, 0x01, 0x20,
+    ]));
+    let esm_mod_bearer_nas = S1apNasPdu::new(Bytes::from_static(&[
+        0x17, 0x11, 0x22, 0x33, 0x44, 0x02, 0x62, 0x00, 0xC9,
+    ]));
+    let esm_deact_bearer_nas = S1apNasPdu::new(Bytes::from_static(&[
+        0x17, 0x11, 0x22, 0x33, 0x44, 0x03, 0x62, 0x00, 0xCD, 0x24,
+    ]));
+
+    // Group 1: Dedicated Bearer Management (Procs 5, 6, 7, 8 — 7 PDUs)
+
+    // 29. E-RABSetupRequest
+    s1ap.push(s1ap_entry(
+        "ERabSetupRequest",
+        &ERabSetupRequest {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            ue_ambr: Some(UeAggregateMaximumBitrate::new(1_000_000_000, 500_000_000)),
+            e_rabs_to_be_setup: vec![
+                ERabToBeSetupItemBearerSuReq {
+                    e_rab_id: 6,
+                    qos: qos_volte,
+                    transport_layer_address: TransportLayerAddress::from_ipv4(Ipv4Addr::new(
+                        10, 20, 0, 1,
+                    )),
+                    gtp_teid: GtpTeid(0x1122_3344),
+                    nas_pdu: esm_act_ded_nas.clone(),
+                },
+                ERabToBeSetupItemBearerSuReq {
+                    e_rab_id: 7,
+                    qos: qos_default,
+                    transport_layer_address: TransportLayerAddress::from_ipv6(Ipv6Addr::new(
+                        0x2001, 0x0db8, 0, 0, 0, 0, 0, 7,
+                    )),
+                    gtp_teid: GtpTeid(0x5566_7788),
+                    nas_pdu: esm_act_ded_nas,
+                },
+            ],
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 30. E-RABSetupResponse
+    s1ap.push(s1ap_entry(
+        "ERabSetupResponse",
+        &ERabSetupResponse {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            e_rabs_setup: Some(vec![ERabSetupItemBearerSuRes {
+                e_rab_id: 6,
+                transport_layer_address: TransportLayerAddress::from_ipv4(Ipv4Addr::new(
+                    10, 20, 0, 2,
+                )),
+                gtp_teid: GtpTeid(0xAABB_CCDD),
+            }]),
+            e_rabs_failed_to_setup: Some(vec![ERabItem {
+                e_rab_id: 7,
+                cause: Cause::RadioNetwork(CauseRadioNetwork::RadioResourcesNotAvailable),
+            }]),
+            criticality_diagnostics: None,
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 31. E-RABModifyRequest
+    s1ap.push(s1ap_entry(
+        "ERabModifyRequest",
+        &ERabModifyRequest {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            ue_ambr: Some(UeAggregateMaximumBitrate::with_extended(
+                10_000_000_000,
+                5_000_000_000,
+                Some(20_000_000_000),
+                None,
+            )),
+            e_rabs_to_be_modified: vec![ERabToBeModifiedItemBearerModReq {
+                e_rab_id: 6,
+                qos: qos_volte,
+                nas_pdu: esm_mod_bearer_nas,
+            }],
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 32. E-RABModifyResponse
+    s1ap.push(s1ap_entry(
+        "ERabModifyResponse",
+        &ERabModifyResponse {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            e_rabs_modified: Some(vec![ERabModifyItemBearerModRes { e_rab_id: 6 }]),
+            e_rabs_failed_to_modify: Some(vec![ERabItem {
+                e_rab_id: 8,
+                cause: Cause::RadioNetwork(CauseRadioNetwork::UnknownERabId),
+            }]),
+            criticality_diagnostics: None,
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 33. E-RABReleaseCommand
+    s1ap.push(s1ap_entry(
+        "ERabReleaseCommand",
+        &ERabReleaseCommand {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            ue_ambr: Some(UeAggregateMaximumBitrate::new(500_000_000, 250_000_000)),
+            e_rabs_to_be_released: vec![ERabItem {
+                e_rab_id: 6,
+                cause: Cause::Nas(CauseNas::NormalRelease),
+            }],
+            nas_pdu: Some(esm_deact_bearer_nas),
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 34. E-RABReleaseResponse
+    s1ap.push(s1ap_entry(
+        "ERabReleaseResponse",
+        &ERabReleaseResponse {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            e_rabs_released: Some(vec![ERabReleaseItemBearerRelComp { e_rab_id: 6 }]),
+            e_rabs_failed_to_release: Some(vec![ERabItem {
+                e_rab_id: 9,
+                cause: Cause::RadioNetwork(CauseRadioNetwork::UnknownERabId),
+            }]),
+            criticality_diagnostics: None,
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 35. E-RABReleaseIndication
+    s1ap.push(s1ap_entry(
+        "ERabReleaseIndication",
+        &ERabReleaseIndication {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            e_rabs_released: vec![ERabItem {
+                e_rab_id: 6,
+                cause: Cause::RadioNetwork(CauseRadioNetwork::ReleaseDueToEutranGeneratedReason),
+            }],
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // Group 2: S1 Handover Full Suite (Procs 0, 1, 2, 4, 24, 25 — 11 PDUs)
+    let src_to_tgt = SourceEnbToTargetEnbTransparentContainer {
+        rrc_container: Bytes::from_static(&[0x80]),
+        target_cell_id: EutranCgi {
+            plmn,
+            cell_id: 0x0002_0201,
+        },
+        subscriber_profile_id_for_rfp: Some(12),
+        ue_history_information: vec![LastVisitedEutranCellInfo {
+            global_cell_id: EutranCgi {
+                plmn,
+                cell_id: 0x0001_0201,
+            },
+            cell_size: CellSize::Medium,
+            time_ue_stayed_in_cell: 120,
+        }],
+    }
+    .encode()?;
+    let tgt_to_src = TargetEnbToSourceEnbTransparentContainer {
+        rrc_container: Bytes::from_static(&[0x80]),
+    }
+    .encode()?;
+
+    // 36. HandoverRequired
+    s1ap.push(s1ap_entry(
+        "HandoverRequired",
+        &HandoverRequired {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            handover_type: HandoverType::IntraLte,
+            cause: Cause::RadioNetwork(CauseRadioNetwork::HandoverDesirableForRadioReason),
+            target_id: TargetId::TargetEnbId(TargetEnbId {
+                global_enb_id: GlobalEnbId {
+                    plmn,
+                    enb_id: EnbId::Macro(0x00202),
+                },
+                selected_tai: Tai::new(plmn, 2),
+            }),
+            source_to_target_transparent_container: src_to_tgt.clone(),
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 37. HandoverCommand
+    s1ap.push(s1ap_entry(
+        "HandoverCommand",
+        &HandoverCommand {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            handover_type: HandoverType::IntraLte,
+            e_rabs_subject_to_data_forwarding: Some(vec![ERabDataForwardingItem {
+                e_rab_id: 5,
+                dl_transport_layer_address: Some(TransportLayerAddress::from_ipv4(Ipv4Addr::new(
+                    10, 30, 0, 2,
+                ))),
+                dl_gtp_teid: Some(GtpTeid(0xDEAD_0001)),
+                ul_transport_layer_address: Some(TransportLayerAddress::from_ipv4(Ipv4Addr::new(
+                    10, 30, 0, 2,
+                ))),
+                ul_gtp_teid: Some(GtpTeid(0xDEAD_0002)),
+            }]),
+            e_rabs_to_release: Some(vec![ERabItem {
+                e_rab_id: 6,
+                cause: Cause::RadioNetwork(
+                    CauseRadioNetwork::NoRadioResourcesAvailableInTargetCell,
+                ),
+            }]),
+            target_to_source_transparent_container: tgt_to_src.clone(),
+            criticality_diagnostics: None,
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 38. HandoverPreparationFailure
+    s1ap.push(s1ap_entry(
+        "HandoverPreparationFailure",
+        &HandoverPreparationFailure {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            cause: Cause::RadioNetwork(CauseRadioNetwork::HoTargetNotAllowed),
+            criticality_diagnostics: Some(crit_diag_for(ProcedureCode::HandoverPreparation)),
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 39. HandoverRequest
+    s1ap.push(s1ap_entry(
+        "HandoverRequest",
+        &HandoverRequest {
+            mme_ue_s1ap_id: 1001,
+            handover_type: HandoverType::IntraLte,
+            cause: Cause::RadioNetwork(CauseRadioNetwork::HandoverDesirableForRadioReason),
+            ue_ambr: UeAggregateMaximumBitrate::new(1_000_000_000, 500_000_000),
+            e_rabs_to_be_setup: vec![
+                ERabToBeSetupItemHoReq {
+                    e_rab_id: 5,
+                    transport_layer_address: TransportLayerAddress::from_ipv4(Ipv4Addr::new(
+                        10, 10, 0, 1,
+                    )),
+                    gtp_teid: GtpTeid(0x0102_0304),
+                    qos: qos_default,
+                },
+                ERabToBeSetupItemHoReq {
+                    e_rab_id: 6,
+                    transport_layer_address: TransportLayerAddress::from_ipv4(Ipv4Addr::new(
+                        10, 10, 0, 1,
+                    )),
+                    gtp_teid: GtpTeid(0x0506_0708),
+                    qos: qos_volte,
+                },
+            ],
+            source_to_target_transparent_container: src_to_tgt,
+            ue_security_capabilities: UeSecurityCapabilities {
+                encryption_algorithms: 0xE000,
+                integrity_algorithms: 0xE000,
+            },
+            handover_restriction_list: Some(HandoverRestrictionList {
+                serving_plmn: plmn,
+                equivalent_plmns: Some(vec![eq_plmn]),
+                forbidden_tas: None,
+                forbidden_las: None,
+                forbidden_inter_rats: None,
+                nr_restriction_in_eps_as_secondary_rat: false,
+            }),
+            security_context: SecurityContext {
+                next_hop_chaining_count: 2,
+                next_hop_parameter: [0x3C; 32],
+            },
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 40. HandoverRequestAcknowledge
+    s1ap.push(s1ap_entry(
+        "HandoverRequestAcknowledge",
+        &HandoverRequestAcknowledge {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 3001,
+            e_rabs_admitted: vec![ERabAdmittedItem {
+                e_rab_id: 5,
+                transport_layer_address: TransportLayerAddress::from_ipv4(Ipv4Addr::new(
+                    10, 30, 0, 2,
+                )),
+                gtp_teid: GtpTeid(0xCAFE_0005),
+                dl_transport_layer_address: Some(TransportLayerAddress::from_ipv4(Ipv4Addr::new(
+                    10, 30, 0, 2,
+                ))),
+                dl_gtp_teid: Some(GtpTeid(0xDEAD_0001)),
+                ul_transport_layer_address: None,
+                ul_gtp_teid: None,
+            }],
+            e_rabs_failed_to_setup: Some(vec![ERabFailedToSetupItemHoReqAck {
+                e_rab_id: 6,
+                cause: Cause::RadioNetwork(
+                    CauseRadioNetwork::NoRadioResourcesAvailableInTargetCell,
+                ),
+            }]),
+            target_to_source_transparent_container: tgt_to_src,
+            criticality_diagnostics: None,
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 41. HandoverFailure
+    s1ap.push(s1ap_entry(
+        "HandoverFailure",
+        &HandoverFailure {
+            mme_ue_s1ap_id: 1001,
+            cause: Cause::RadioNetwork(CauseRadioNetwork::NoRadioResourcesAvailableInTargetCell),
+            criticality_diagnostics: None,
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 42. HandoverNotify
+    s1ap.push(s1ap_entry(
+        "HandoverNotify",
+        &HandoverNotify {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 3001,
+            eutran_cgi: EutranCgi {
+                plmn,
+                cell_id: 0x0002_0201,
+            },
+            tai: Tai::new(plmn, 2),
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 43. HandoverCancel
+    s1ap.push(s1ap_entry(
+        "HandoverCancel",
+        &HandoverCancel {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            cause: Cause::RadioNetwork(CauseRadioNetwork::HandoverCancelled),
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 44. HandoverCancelAcknowledge
+    s1ap.push(s1ap_entry(
+        "HandoverCancelAcknowledge",
+        &HandoverCancelAcknowledge {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            criticality_diagnostics: None,
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    let status_container = EnbStatusTransferTransparentContainer {
+        bearers_subject_to_status_transfer: vec![
+            BearersSubjectToStatusTransferItem {
+                e_rab_id: 5,
+                ul_count_value: CountValue {
+                    pdcp_sn: 1024,
+                    hfn: 42,
+                },
+                dl_count_value: CountValue {
+                    pdcp_sn: 2048,
+                    hfn: 99,
+                },
+                receive_status_of_ul_pdcp_sdus: None,
+            },
+            BearersSubjectToStatusTransferItem {
+                e_rab_id: 6,
+                ul_count_value: CountValue {
+                    pdcp_sn: 4095,
+                    hfn: 1_048_575,
+                },
+                dl_count_value: CountValue { pdcp_sn: 0, hfn: 0 },
+                receive_status_of_ul_pdcp_sdus: Some(Bytes::from(vec![0xAAu8; 512])),
+            },
+        ],
+    };
+
+    // 45. eNBStatusTransfer
+    s1ap.push(s1ap_entry(
+        "EnbStatusTransfer",
+        &EnbStatusTransfer {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            status_transfer_container: status_container.clone(),
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 46. MMEStatusTransfer
+    s1ap.push(s1ap_entry(
+        "MmeStatusTransfer",
+        &MmeStatusTransfer {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 3001,
+            status_transfer_container: status_container,
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // Group 3: Context Mod, Config Update, NAS Non-Delivery, Overload & EN-DC Usage (13 PDUs)
+
+    // 47. UEContextModificationRequest
+    s1ap.push(s1ap_entry(
+        "UeContextModificationRequest",
+        &UeContextModificationRequest {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            security_key: Some(SecurityKey([0x77; 32])),
+            subscriber_profile_id_for_rfp: Some(7),
+            ue_ambr: Some(UeAggregateMaximumBitrate::with_extended(
+                10_000_000_000,
+                5_000_000_000,
+                Some(30_000_000_000),
+                Some(15_000_000_000),
+            )),
+            ue_security_capabilities: Some(UeSecurityCapabilities {
+                encryption_algorithms: 0xE000,
+                integrity_algorithms: 0xE000,
+            }),
+            nr_ue_security_capabilities: Some(NrUeSecurityCapabilities {
+                nr_encryption_algorithms: 0xE000,
+                nr_integrity_algorithms: 0xE000,
+            }),
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 48. UEContextModificationResponse
+    s1ap.push(s1ap_entry(
+        "UeContextModificationResponse",
+        &UeContextModificationResponse {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            criticality_diagnostics: None,
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 49. UEContextModificationFailure
+    s1ap.push(s1ap_entry(
+        "UeContextModificationFailure",
+        &UeContextModificationFailure {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            cause: Cause::RadioNetwork(CauseRadioNetwork::InteractionWithOtherProcedure),
+            criticality_diagnostics: Some(crit_diag_for(ProcedureCode::UeContextModification)),
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 50. eNBConfigurationUpdate
+    s1ap.push(s1ap_entry(
+        "EnbConfigurationUpdate",
+        &EnbConfigurationUpdate {
+            enb_name: Some("eNB-UPDATED-01".to_string()),
+            supported_tas: Some(vec![
+                SupportedTaItem {
+                    tac: 1,
+                    broadcast_plmns: vec![plmn],
+                },
+                SupportedTaItem {
+                    tac: 2,
+                    broadcast_plmns: vec![plmn, eq_plmn],
+                },
+            ]),
+            default_paging_drx: Some(PagingDrx::V64),
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 51. eNBConfigurationUpdateAcknowledge
+    s1ap.push(s1ap_entry(
+        "EnbConfigurationUpdateAcknowledge",
+        &EnbConfigurationUpdateAcknowledge {
+            criticality_diagnostics: None,
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 52. eNBConfigurationUpdateFailure
+    s1ap.push(s1ap_entry(
+        "EnbConfigurationUpdateFailure",
+        &EnbConfigurationUpdateFailure {
+            cause: Cause::Misc(CauseMisc::ControlProcessingOverload),
+            time_to_wait: Some(TimeToWait::V20s),
+            criticality_diagnostics: None,
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 53. MMEConfigurationUpdate
+    s1ap.push(s1ap_entry(
+        "MmeConfigurationUpdate",
+        &MmeConfigurationUpdate {
+            mme_name: Some("MME-SIM-UPDATED".to_string()),
+            served_gummeis: Some(vec![ServedGummeiItem {
+                served_plmns: vec![plmn],
+                served_group_ids: vec![1, 2],
+                served_mmecs: vec![1, 2],
+            }]),
+            relative_mme_capacity: Some(128),
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 54. MMEConfigurationUpdateAcknowledge
+    s1ap.push(s1ap_entry(
+        "MmeConfigurationUpdateAcknowledge",
+        &MmeConfigurationUpdateAcknowledge {
+            criticality_diagnostics: None,
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 55. MMEConfigurationUpdateFailure
+    s1ap.push(s1ap_entry(
+        "MmeConfigurationUpdateFailure",
+        &MmeConfigurationUpdateFailure {
+            cause: Cause::Misc(CauseMisc::OmIntervention),
+            time_to_wait: Some(TimeToWait::V5s),
+            criticality_diagnostics: None,
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 56. NASNonDeliveryIndication
+    s1ap.push(s1ap_entry(
+        "NasNonDeliveryIndication",
+        &NasNonDeliveryIndication {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            nas_pdu: S1apNasPdu::new(auth_req_bytes.clone()),
+            cause: Cause::RadioNetwork(CauseRadioNetwork::RadioConnectionWithUeLost),
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 57. OverloadStart
+    s1ap.push(s1ap_entry(
+        "OverloadStart",
+        &OverloadStart {
+            overload_response: OverloadResponse::OverloadAction(
+                OverloadAction::RejectRrcCrNonEmergencyMoDt,
+            ),
+        }
+        .to_pdu(),
+        fields(&[]),
+    )?);
+
+    // 58. OverloadStop
+    s1ap.push(s1ap_entry("OverloadStop", &OverloadStop.to_pdu(), fields(&[]))?);
+
+    // 59. SecondaryRATDataUsageReport
+    s1ap.push(s1ap_entry(
+        "SecondaryRatDataUsageReport",
+        &SecondaryRatDataUsageReport {
+            mme_ue_s1ap_id: 1001,
+            enb_ue_s1ap_id: 2001,
+            secondary_rat_data_usage_report_list: vec![SecondaryRatDataUsageReportItem {
+                e_rab_id: 5,
+                secondary_rat_type: SecondaryRatType::Nr,
+                e_rab_usage_report_list: vec![
+                    ERabUsageReportItem {
+                        start_timestamp: [0x67, 0x10, 0x00, 0x00],
+                        end_timestamp: [0x67, 0x10, 0x00, 0x3C],
+                        usage_count_ul: 1_234_567_890,
+                        usage_count_dl: 98_765_432_100,
+                    },
+                    ERabUsageReportItem {
+                        start_timestamp: [0x67, 0x10, 0x00, 0x3C],
+                        end_timestamp: [0x67, 0x10, 0x00, 0x78],
+                        usage_count_ul: u64::MAX,
+                        usage_count_dl: 0,
+                    },
+                ],
+            }],
+            handover_flag: Some(HandoverFlag::HandoverPreparation),
         }
         .to_pdu(),
         fields(&[]),

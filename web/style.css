@@ -373,6 +373,18 @@ input:focus, select:focus, textarea:focus {
   width: 165px;
 }
 
+.inline-rate-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.input-rate {
+  width: 78px;
+  padding: 3px 6px;
+  font-size: 11px;
+}
+
 .toolbar {
   display: flex;
   gap: 8px;

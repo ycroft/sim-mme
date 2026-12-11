@@ -1,8 +1,10 @@
 //! Cross-platform SCTP abstraction layer (RFC 4960 / RFC 9260) for S1-MME control plane.
 
 pub mod carrier;
+pub mod l2;
 #[cfg(target_os = "linux")]
 pub mod lksctp;
+pub mod npcap;
 pub mod packet;
 pub mod userspace;
 

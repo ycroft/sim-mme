@@ -2,7 +2,7 @@
 //! ICMP Echo auto-responder, `"MMET"` probe statistics tracker, and EN-DC End Marker switcher.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,12 +18,14 @@ use tokio::task::JoinHandle;
 use tracing::{debug, trace, warn};
 
 use crate::error::GtpuError;
+use crate::pacer::{PacerAction, RatePacer, TimerResolutionGuard};
 use crate::packet::{
     build_ipv4_icmp_echo_reply, encode_g_pdu_into, parse_ipv4_header, parse_ipv4_icmp_echo,
     parse_ipv4_udp_packet, write_g_pdu_header, write_ipv4_icmp_echo_into,
     write_ipv4_udp_packet_into, ErrorIndicationData, GtpuMessageType, GtpuPacket, MmetProbeHeader,
-    GTPU_MANDATORY_HEADER_LEN, ICMP_ECHO_HEADER_LEN, ICMP_TYPE_ECHO_REPLY, ICMP_TYPE_ECHO_REQUEST,
-    IPV4_HEADER_LEN, IP_PROTO_ICMP, IP_PROTO_UDP, MMET_HEADER_LEN, MMET_MAGIC, UDP_HEADER_LEN,
+    UdpMmetPacketTemplate, GTPU_MANDATORY_HEADER_LEN, ICMP_ECHO_HEADER_LEN, ICMP_TYPE_ECHO_REPLY,
+    ICMP_TYPE_ECHO_REQUEST, INLINE_PACKET_BUF_CAP, IPV4_HEADER_LEN, IP_PROTO_ICMP, IP_PROTO_UDP,
+    MMET_HEADER_LEN, MMET_MAGIC,
 };
 use crate::tunnel::{TunnelEntry, TunnelTable, UserPlaneMode};
 
@@ -40,6 +42,16 @@ const IPV6_HEADER_LEN: usize = 40;
 
 /// Maximum inner L4 payload size accepted by traffic flow configurations.
 pub const MAX_FLOW_PAYLOAD_SIZE: usize = 65_000;
+
+/// Maximum number of concurrent OS TX worker threads per traffic flow.
+pub const MAX_TX_WORKERS: usize = 16;
+
+/// Bitrate threshold (50 Mbps) at or above which flows run on dedicated blocking OS TX thread(s)
+/// with Windows 1 ms multimedia timer resolution and 32 MiB socket send buffers.
+pub const HIGH_RATE_THRESHOLD_BPS: u64 = 50_000_000;
+
+/// Preferred OS UDP socket buffer size (32 MiB) for 1~5 Gbps multi-worker throughput.
+const SOCKET_BUF_SIZE: usize = 32 * 1024 * 1024;
 
 /// Pacing mode for a built-in traffic generator flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,16 +208,21 @@ impl FlowRxState {
 /// Shared runtime state for a traffic flow.
 struct FlowRuntime {
     config: TrafficFlowConfig,
+    rate_mode: Arc<ArcSwap<RateMode>>,
+    rate_generation: AtomicU64,
+    rate_notify: watch::Sender<u64>,
     tunnel_slot: Arc<ArcSwap<TunnelEntry>>,
     initial_tunnel_switches: u64,
     started_at: Instant,
     stopped_at: Mutex<Option<Instant>>,
     running: AtomicBool,
+    next_seq: AtomicU64,
     tx_packets: AtomicU64,
     tx_bytes: AtomicU64,
     rx_state: Mutex<FlowRxState>,
     stop_tx: watch::Sender<bool>,
     task_handle: Mutex<Option<JoinHandle<()>>>,
+    thread_handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 impl FlowRuntime {
@@ -285,6 +302,7 @@ struct UserPlaneInner {
     local_addr: SocketAddr,
     tunnels: Arc<TunnelTable>,
     flows: DashMap<u32, Arc<FlowRuntime>>,
+    default_tx_workers: AtomicUsize,
     epoch: Instant,
     recovery_counter: AtomicU8,
     echo_requests_received: AtomicU64,
@@ -373,6 +391,7 @@ impl GtpuUserPlane {
             local_addr,
             tunnels,
             flows: DashMap::new(),
+            default_tx_workers: AtomicUsize::new(1),
             epoch: Instant::now(),
             recovery_counter: AtomicU8::new(0),
             echo_requests_received: AtomicU64::new(0),
@@ -561,8 +580,37 @@ impl GtpuUserPlane {
         send_downlink_ip_inner(&self.inner, ue_ip, inner_ip_packet).await
     }
 
-    /// Starts a new built-in downlink traffic generator flow targeting `cfg.target_ul_teid`.
+    /// Sets the default number of TX worker threads used by [`Self::start_flow`] (clamped to `1..=16`).
+    pub fn set_default_tx_workers(&self, workers: usize) {
+        let clamped = workers.clamp(1, MAX_TX_WORKERS);
+        self.inner
+            .default_tx_workers
+            .store(clamped, Ordering::Relaxed);
+    }
+
+    /// Returns the default number of TX worker threads used by [`Self::start_flow`].
+    pub fn default_tx_workers(&self) -> usize {
+        self.inner.default_tx_workers.load(Ordering::Relaxed)
+    }
+
+    /// Starts a new built-in downlink traffic generator flow targeting `cfg.target_ul_teid`,
+    /// using [`Self::default_tx_workers`] (default `1`).
     pub fn start_flow(&self, cfg: TrafficFlowConfig) -> Result<(), GtpuError> {
+        self.start_flow_with_workers(cfg, self.default_tx_workers())
+    }
+
+    /// Starts a new built-in downlink traffic generator flow targeting `cfg.target_ul_teid`
+    /// with an explicit TX worker count (clamped to `1..=16`).
+    ///
+    /// High-rate flows (`MaxRate`, `Cbr >= 50 Mbps`, `Burst peak >= 50 Mbps`, or `tx_workers > 1`)
+    /// run on dedicated blocking OS TX thread(s) with 32 MiB `SO_SNDBUF`, Windows 1 ms multimedia
+    /// timer resolution (`timeBeginPeriod(1)`), hybrid spin-sleep pacing, and O(1) incremental
+    /// UDP checksums over a pre-allocated `[u8; 2048]` packet template.
+    pub fn start_flow_with_workers(
+        &self,
+        cfg: TrafficFlowConfig,
+        tx_workers: usize,
+    ) -> Result<(), GtpuError> {
         if self.inner.shutdown_flag.load(Ordering::Acquire) {
             return Err(GtpuError::EngineShutdown);
         }
@@ -595,8 +643,24 @@ impl GtpuUserPlane {
             }
         }
 
+        let workers = tx_workers.clamp(1, MAX_TX_WORKERS);
+        let use_dedicated_threads = workers > 1 || is_high_rate(&cfg.rate_mode);
+
+        // Pre-create blocking TX sockets before registering the flow so errors fail cleanly.
+        let mut worker_sockets = Vec::new();
+        if use_dedicated_threads {
+            worker_sockets.reserve(workers);
+            for _ in 0..workers {
+                worker_sockets.push(create_blocking_tx_socket(self.inner.local_addr)?);
+            }
+        }
+
         let (stop_tx, stop_rx) = watch::channel(false);
+        let (rate_notify, rate_rx) = watch::channel(0u64);
         let runtime = Arc::new(FlowRuntime {
+            rate_mode: Arc::new(ArcSwap::from_pointee(cfg.rate_mode)),
+            rate_generation: AtomicU64::new(0),
+            rate_notify,
             config: cfg.clone(),
             tunnel_slot,
             initial_tunnel_switches: initial_snap
@@ -606,23 +670,59 @@ impl GtpuUserPlane {
             started_at: Instant::now(),
             stopped_at: Mutex::new(None),
             running: AtomicBool::new(true),
+            next_seq: AtomicU64::new(0),
             tx_packets: AtomicU64::new(0),
             tx_bytes: AtomicU64::new(0),
             rx_state: Mutex::new(FlowRxState::default()),
             stop_tx,
             task_handle: Mutex::new(None),
+            thread_handles: Mutex::new(Vec::new()),
         });
 
         self.inner.flows.insert(cfg.flow_id, Arc::clone(&runtime));
 
-        let inner_clone = Arc::clone(&self.inner);
-        let rt_clone = Arc::clone(&runtime);
-        let shutdown_rx = self.inner.shutdown_tx.subscribe();
-        let handle = tokio::spawn(async move {
-            run_flow_tx_loop(inner_clone, rt_clone, stop_rx, shutdown_rx).await;
-        });
+        if use_dedicated_threads {
+            let mut spawned = Vec::with_capacity(workers);
+            for (worker_idx, tx_socket) in worker_sockets.into_iter().enumerate() {
+                let inner_clone = Arc::clone(&self.inner);
+                let rt_clone = Arc::clone(&runtime);
+                let thread_name = format!("gtpu-tx-{}-{worker_idx}", cfg.flow_id);
+                match std::thread::Builder::new()
+                    .name(thread_name)
+                    .spawn(move || {
+                        run_flow_tx_worker_blocking(
+                            inner_clone,
+                            rt_clone,
+                            tx_socket,
+                            worker_idx,
+                            workers,
+                        );
+                    }) {
+                    Ok(handle) => spawned.push(handle),
+                    Err(io_err) => {
+                        runtime.signal_stop();
+                        for h in spawned {
+                            let _ = h.join();
+                        }
+                        self.inner.flows.remove(&cfg.flow_id);
+                        return Err(GtpuError::Io(io_err));
+                    }
+                }
+            }
 
-        {
+            let mut slot = runtime
+                .thread_handles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = spawned;
+        } else {
+            let inner_clone = Arc::clone(&self.inner);
+            let rt_clone = Arc::clone(&runtime);
+            let shutdown_rx = self.inner.shutdown_tx.subscribe();
+            let handle = tokio::spawn(async move {
+                run_flow_tx_loop_async(inner_clone, rt_clone, stop_rx, shutdown_rx, rate_rx).await;
+            });
+
             let mut slot = runtime
                 .task_handle
                 .lock()
@@ -631,6 +731,31 @@ impl GtpuUserPlane {
         }
 
         Ok(())
+    }
+
+    /// Dynamically updates the pacing [`RateMode`] of an active traffic flow without
+    /// interrupting transmission, immediately resetting the flow's token bucket.
+    pub fn update_flow_rate(&self, flow_id: u32, new_rate: RateMode) -> Result<(), GtpuError> {
+        validate_rate_mode(&new_rate)?;
+
+        let flow = self
+            .inner
+            .flows
+            .get(&flow_id)
+            .map(|r| Arc::clone(r.value()))
+            .ok_or(GtpuError::FlowNotFound { flow_id })?;
+
+        flow.rate_mode.store(Arc::new(new_rate));
+        let next_gen = flow.rate_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = flow.rate_notify.send(next_gen);
+
+        debug!(flow_id, ?new_rate, generation = next_gen, "updated live traffic flow rate");
+        Ok(())
+    }
+
+    /// Returns the currently configured [`RateMode`] for `flow_id`, if registered.
+    pub fn flow_rate_mode(&self, flow_id: u32) -> Option<RateMode> {
+        self.inner.flows.get(&flow_id).map(|f| **f.rate_mode.load())
     }
 
     /// Stops a running traffic flow and returns its latest [`FlowStatsSnapshot`].
@@ -697,27 +822,43 @@ impl GtpuUserPlane {
         Ok(new_entry)
     }
 
-    /// Cleanly cancels all traffic flows and the UDP receive loop, awaiting task completion.
+    /// Cleanly cancels all traffic flows and the UDP receive loop, awaiting task and OS worker completion.
     pub async fn shutdown(&self) {
         self.inner.shutdown_flag.store(true, Ordering::Release);
         let _ = self.inner.shutdown_tx.send(true);
 
-        let handles: Vec<JoinHandle<()>> = self
-            .inner
-            .flows
-            .iter()
-            .filter_map(|entry| {
-                let flow = entry.value();
-                flow.signal_stop();
-                flow.task_handle
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take()
-            })
-            .collect();
+        let mut async_handles: Vec<JoinHandle<()>> = Vec::new();
+        let mut os_threads: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
-        for handle in handles {
+        for entry in self.inner.flows.iter() {
+            let flow = entry.value();
+            flow.signal_stop();
+            if let Some(h) = flow
+                .task_handle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                async_handles.push(h);
+            }
+            let mut threads = flow
+                .thread_handles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            os_threads.append(&mut threads);
+        }
+
+        for handle in async_handles {
             let _ = handle.await;
+        }
+
+        if !os_threads.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for handle in os_threads {
+                    let _ = handle.join();
+                }
+            })
+            .await;
         }
 
         let rx_task = self.rx_handle.lock().await.take();
@@ -744,12 +885,60 @@ fn create_udp_socket(addr: SocketAddr) -> Result<UdpSocket, GtpuError> {
     };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     // Best-effort buffer enlargement for multi-Gbps throughput without failing on OS limits.
-    let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
-    let _ = sock.set_send_buffer_size(8 * 1024 * 1024);
+    for size in [SOCKET_BUF_SIZE, 8 * 1024 * 1024, 2 * 1024 * 1024] {
+        if sock.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in [SOCKET_BUF_SIZE, 8 * 1024 * 1024, 2 * 1024 * 1024] {
+        if sock.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
     sock.set_nonblocking(true)?;
     sock.bind(&SockAddr::from(addr))?;
     let std_sock: std::net::UdpSocket = sock.into();
     Ok(UdpSocket::from_std(std_sock)?)
+}
+
+fn create_blocking_tx_socket(local_hint: SocketAddr) -> Result<std::net::UdpSocket, GtpuError> {
+    let bind_addr = SocketAddr::new(local_hint.ip(), 0);
+    let domain = match bind_addr {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    for size in [SOCKET_BUF_SIZE, 8 * 1024 * 1024, 2 * 1024 * 1024] {
+        if sock.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    sock.set_nonblocking(false)?;
+    sock.bind(&SockAddr::from(bind_addr))?;
+    Ok(sock.into())
+}
+
+#[inline]
+const fn is_high_rate(mode: &RateMode) -> bool {
+    match *mode {
+        RateMode::MaxRate => true,
+        RateMode::Cbr { bps } => bps >= HIGH_RATE_THRESHOLD_BPS,
+        RateMode::Burst { peak_bps, .. } => peak_bps >= HIGH_RATE_THRESHOLD_BPS,
+    }
+}
+
+fn validate_rate_mode(mode: &RateMode) -> Result<(), GtpuError> {
+    match *mode {
+        RateMode::Cbr { bps: 0 } => Err(GtpuError::InvalidFlowConfig {
+            reason: "CBR bps must be > 0".to_string(),
+        }),
+        RateMode::Burst {
+            peak_bps, on_ms, ..
+        } if peak_bps == 0 || on_ms == 0 => Err(GtpuError::InvalidFlowConfig {
+            reason: "Burst peak_bps and on_ms must be > 0".to_string(),
+        }),
+        _ => Ok(()),
+    }
 }
 
 async fn send_downlink_ip_inner(
@@ -790,21 +979,7 @@ fn validate_flow_config(cfg: &TrafficFlowConfig) -> Result<(), GtpuError> {
             ),
         });
     }
-    match cfg.rate_mode {
-        RateMode::Cbr { bps: 0 } => {
-            return Err(GtpuError::InvalidFlowConfig {
-                reason: "CBR bps must be > 0".to_string(),
-            });
-        }
-        RateMode::Burst {
-            peak_bps, on_ms, ..
-        } if peak_bps == 0 || on_ms == 0 => {
-            return Err(GtpuError::InvalidFlowConfig {
-                reason: "Burst peak_bps and on_ms must be > 0".to_string(),
-            });
-        }
-        _ => {}
-    }
+    validate_rate_mode(&cfg.rate_mode)?;
     Ok(())
 }
 
@@ -1083,36 +1258,193 @@ fn record_probe_rx(inner: &UserPlaneInner, probe: MmetProbeHeader, packet_bytes:
     }
 }
 
-async fn run_flow_tx_loop(
+/// Pre-allocated scratch buffers for `IcmpEcho` flows (boxed inside [`FlowPacketBuilder`]
+/// so the enum stays sized to the inline 2048-byte `Udp` template).
+struct IcmpFlowBuilder {
+    inline_pkt: [u8; INLINE_PACKET_BUF_CAP],
+    jumbo_pkt: Option<Vec<u8>>,
+    inline_payload: [u8; INLINE_PACKET_BUF_CAP],
+    jumbo_payload: Option<Vec<u8>>,
+    payload_size: usize,
+    wire_len: usize,
+    inner_len: usize,
+}
+
+/// Zero-allocation-per-packet builder for built-in TX workers.
+enum FlowPacketBuilder {
+    Udp(Box<UdpMmetPacketTemplate>),
+    Icmp(Box<IcmpFlowBuilder>),
+}
+
+impl FlowPacketBuilder {
+    fn new(cfg: &TrafficFlowConfig, initial: &TunnelEntry) -> Result<Self, GtpuError> {
+        let dst_ip = match initial.ue_ip {
+            IpAddr::V4(v4) => v4,
+            IpAddr::V6(_) => {
+                return Err(GtpuError::InvalidFlowConfig {
+                    reason: format!("expected IPv4 UE IP, got {}", initial.ue_ip),
+                });
+            }
+        };
+
+        match cfg.protocol {
+            TrafficProtocol::Udp => {
+                let tpl = UdpMmetPacketTemplate::new(
+                    initial.peer_dl_teid,
+                    cfg.src_ip,
+                    dst_ip,
+                    initial.dscp,
+                    cfg.src_port,
+                    cfg.dst_port,
+                    cfg.flow_id,
+                    cfg.payload_size,
+                )?;
+                Ok(Self::Udp(Box::new(tpl)))
+            }
+            TrafficProtocol::IcmpEcho => {
+                let inner_len = IPV4_HEADER_LEN + ICMP_ECHO_HEADER_LEN + cfg.payload_size;
+                let wire_len = GTPU_MANDATORY_HEADER_LEN + inner_len;
+                let jumbo_pkt = if wire_len > INLINE_PACKET_BUF_CAP {
+                    Some(vec![0u8; wire_len])
+                } else {
+                    None
+                };
+                let jumbo_payload = if cfg.payload_size > INLINE_PACKET_BUF_CAP {
+                    Some(vec![0x5Au8; cfg.payload_size])
+                } else {
+                    None
+                };
+                Ok(Self::Icmp(Box::new(IcmpFlowBuilder {
+                    inline_pkt: [0u8; INLINE_PACKET_BUF_CAP],
+                    jumbo_pkt,
+                    inline_payload: [0x5Au8; INLINE_PACKET_BUF_CAP],
+                    jumbo_payload,
+                    payload_size: cfg.payload_size,
+                    wire_len,
+                    inner_len,
+                })))
+            }
+        }
+    }
+
+    #[inline]
+    fn wire_len(&self) -> usize {
+        match self {
+            Self::Udp(tpl) => tpl.wire_len(),
+            Self::Icmp(icmp) => icmp.wire_len,
+        }
+    }
+
+    #[inline]
+    fn inner_len(&self) -> usize {
+        match self {
+            Self::Udp(tpl) => tpl.inner_len(),
+            Self::Icmp(icmp) => icmp.inner_len,
+        }
+    }
+
+    #[inline]
+    fn sync_tunnel(&mut self, tunnel: &TunnelEntry) {
+        if let Self::Udp(tpl) = self {
+            if let IpAddr::V4(dst_ip) = tunnel.ue_ip {
+                tpl.update_tunnel_fields(tunnel.peer_dl_teid, dst_ip, tunnel.dscp);
+            }
+        }
+    }
+
+    #[inline]
+    fn build_frame(
+        &mut self,
+        cfg: &TrafficFlowConfig,
+        tunnel: &TunnelEntry,
+        ip_id: u16,
+        seq_no: u64,
+        tx_ts_ns: u64,
+    ) -> Option<&[u8]> {
+        match self {
+            Self::Udp(tpl) => Some(tpl.stamp_and_finalize(ip_id, seq_no, tx_ts_ns)),
+            Self::Icmp(icmp) => {
+                let dst_ip = match tunnel.ue_ip {
+                    IpAddr::V4(v4) => v4,
+                    IpAddr::V6(_) => return None,
+                };
+                let payload_slice = match icmp.jumbo_payload {
+                    Some(ref mut v) => &mut v[..icmp.payload_size],
+                    None => &mut icmp.inline_payload[..icmp.payload_size],
+                };
+                if payload_slice.len() >= MMET_HEADER_LEN {
+                    let probe = MmetProbeHeader::new(cfg.flow_id, seq_no, tx_ts_ns);
+                    let _ = probe.encode_into(payload_slice);
+                }
+                let pkt_slice = match icmp.jumbo_pkt {
+                    Some(ref mut v) => &mut v[..icmp.wire_len],
+                    None => &mut icmp.inline_pkt[..icmp.wire_len],
+                };
+                let inner_len = write_ipv4_icmp_echo_into(
+                    ICMP_TYPE_ECHO_REQUEST,
+                    cfg.src_ip,
+                    dst_ip,
+                    tunnel.dscp,
+                    ip_id,
+                    (cfg.flow_id & 0xFFFF) as u16,
+                    (seq_no & 0xFFFF) as u16,
+                    payload_slice,
+                    &mut pkt_slice[GTPU_MANDATORY_HEADER_LEN..],
+                )
+                .ok()?;
+                write_g_pdu_header(
+                    tunnel.peer_dl_teid,
+                    inner_len,
+                    &mut pkt_slice[..GTPU_MANDATORY_HEADER_LEN],
+                )
+                .ok()?;
+                Some(&pkt_slice[..GTPU_MANDATORY_HEADER_LEN + inner_len])
+            }
+        }
+    }
+}
+
+/// High-throughput dedicated OS thread TX worker for `MaxRate`, `Cbr >= 50 Mbps`,
+/// `Burst peak >= 50 Mbps`, or multi-worker flows (`tx_workers > 1`).
+fn run_flow_tx_worker_blocking(
     inner: Arc<UserPlaneInner>,
     flow: Arc<FlowRuntime>,
-    mut stop_rx: watch::Receiver<bool>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    tx_socket: std::net::UdpSocket,
+    worker_idx: usize,
+    total_workers: usize,
 ) {
+    // Request 1 ms Windows multimedia timer resolution for the lifetime of this worker thread.
+    let _timer_guard = TimerResolutionGuard::acquire_1ms();
+
     let cfg = &flow.config;
     let deadline = cfg
         .duration_ms
         .filter(|&ms| ms > 0)
         .map(|ms| flow.started_at + Duration::from_millis(ms));
 
-    let l4_hdr_len = match cfg.protocol {
-        TrafficProtocol::Udp => UDP_HEADER_LEN,
-        TrafficProtocol::IcmpEcho => ICMP_ECHO_HEADER_LEN,
+    let worker_local_addr = tx_socket.local_addr().unwrap_or(inner.local_addr);
+    let initial_tunnel = flow.tunnel_slot.load_full();
+    let Ok(mut builder) = FlowPacketBuilder::new(cfg, &initial_tunnel) else {
+        flow.signal_stop();
+        return;
     };
-    let inner_pkt_len = IPV4_HEADER_LEN + l4_hdr_len + cfg.payload_size;
-    let wire_pkt_len = GTPU_MANDATORY_HEADER_LEN + inner_pkt_len;
 
-    // Pre-allocate packet and payload buffers once -> zero heap allocations on hot path!
-    let mut pkt_buf = vec![0u8; wire_pkt_len];
-    let mut payload_buf = vec![0x5Au8; cfg.payload_size];
+    let wire_pkt_len = builder.wire_len();
+    let inner_len_u64 = builder.inner_len() as u64;
+    let mut cached_rate_gen = flow.rate_generation.load(Ordering::Acquire);
+    let mut pacer = RatePacer::new(**flow.rate_mode.load(), wire_pkt_len, total_workers);
 
-    let mut seq_no: u64 = 0;
-    let mut ip_id: u16 = 1;
-    let mut last_refill = Instant::now();
-    let mut tokens_bytes: f64 = wire_pkt_len as f64;
+    let mut cached_tunnel_gen = initial_tunnel.active_generation;
+    let mut connected_peer: Option<SocketAddr> = None;
+    if tx_socket.connect(initial_tunnel.peer_dl_addr).is_ok() {
+        connected_peer = Some(initial_tunnel.peer_dl_addr);
+    }
+
+    let mut ip_id: u16 = ((worker_idx as u16).wrapping_mul(4096)).wrapping_add(1);
+    let mut batch_counter: u64 = 0;
 
     loop {
-        if *stop_rx.borrow() || *shutdown_rx.borrow() {
+        if !flow.running.load(Ordering::Relaxed) || inner.shutdown_flag.load(Ordering::Relaxed) {
             break;
         }
         if let Some(dl) = deadline {
@@ -1120,252 +1452,261 @@ async fn run_flow_tx_loop(
                 break;
             }
         }
-        if !inner
-            .tunnels
-            .contains_ul_teid(cfg.target_ul_teid.value())
+
+        // Check tunnel liveness periodically (every 32 batches) to avoid per-packet DashMap hashing.
+        if (batch_counter & 0x1F) == 0
+            && !inner
+                .tunnels
+                .contains_ul_teid(cfg.target_ul_teid.value())
         {
-            debug!(flow_id = cfg.flow_id, "stopping flow because target tunnel was removed");
+            debug!(
+                flow_id = cfg.flow_id,
+                worker = worker_idx,
+                "stopping TX worker because target tunnel was removed"
+            );
             break;
         }
+        batch_counter = batch_counter.wrapping_add(1);
 
-        match cfg.rate_mode {
-            RateMode::Cbr { bps } => {
-                let rate_bytes_per_sec = (bps as f64 / 8.0).max(1.0);
-                let max_burst =
-                    (wire_pkt_len as f64 * 8.0).max(rate_bytes_per_sec * 0.02);
-                let now = Instant::now();
-                let dt = now.saturating_duration_since(last_refill).as_secs_f64();
-                last_refill = now;
-                tokens_bytes = (tokens_bytes + dt * rate_bytes_per_sec).min(max_burst);
+        // Lock-free live rate reload check (once per batch).
+        let current_rate_gen = flow.rate_generation.load(Ordering::Acquire);
+        if current_rate_gen != cached_rate_gen {
+            cached_rate_gen = current_rate_gen;
+            let new_mode = **flow.rate_mode.load();
+            pacer.reset(new_mode, wire_pkt_len, total_workers);
+        }
 
-                let mut sent_in_batch = 0u32;
-                while tokens_bytes >= wire_pkt_len as f64 && sent_in_batch < 16 {
-                    if *stop_rx.borrow() || *shutdown_rx.borrow() {
-                        break;
-                    }
-                    if let Some(dl) = deadline {
-                        if Instant::now() >= dl {
-                            break;
-                        }
-                    }
+        let batch_count = pacer.wait_for_batch_blocking(|| {
+            !flow.running.load(Ordering::Relaxed)
+                || inner.shutdown_flag.load(Ordering::Relaxed)
+                || flow.rate_generation.load(Ordering::Acquire) != cached_rate_gen
+                || deadline.is_some_and(|dl| Instant::now() >= dl)
+        });
 
-                    if send_one_flow_packet(
-                        &inner,
-                        &flow,
-                        &mut pkt_buf,
-                        &mut payload_buf,
-                        seq_no,
-                        ip_id,
-                    )
-                    .await
-                    {
-                        seq_no = seq_no.wrapping_add(1);
-                        ip_id = ip_id.wrapping_add(1);
-                    }
-                    tokens_bytes -= wire_pkt_len as f64;
-                    sent_in_batch += 1;
-                }
+        if batch_count == 0 {
+            continue;
+        }
 
-                if tokens_bytes < wire_pkt_len as f64 {
-                    let deficit = wire_pkt_len as f64 - tokens_bytes;
-                    let wait_secs = (deficit / rate_bytes_per_sec).min(0.005);
-                    let wait = Duration::from_secs_f64(wait_secs);
-                    if wait >= Duration::from_millis(1) {
-                        tokio::select! {
-                            biased;
-                            _ = stop_rx.changed() => break,
-                            _ = shutdown_rx.changed() => break,
-                            _ = tokio::time::sleep(wait) => {}
-                        }
-                    } else {
-                        tokio::task::yield_now().await;
-                    }
+        // Lock-free tunnel snapshot load (picks up EN-DC MeNB -> SgNB switches immediately).
+        let tunnel = flow.tunnel_slot.load();
+        if tunnel.active_generation != cached_tunnel_gen {
+            cached_tunnel_gen = tunnel.active_generation;
+            builder.sync_tunnel(&tunnel);
+            if connected_peer != Some(tunnel.peer_dl_addr) {
+                connected_peer = if tx_socket.connect(tunnel.peer_dl_addr).is_ok() {
+                    Some(tunnel.peer_dl_addr)
                 } else {
-                    tokio::task::yield_now().await;
+                    None
+                };
+            }
+        }
+        let peer_dl_addr = tunnel.peer_dl_addr;
+        let use_connected_send = connected_peer == Some(peer_dl_addr);
+
+        // Fast-path PCAP mirror check ONCE per batch (zero overhead when None).
+        let mirror_guard = inner.pcap_mirror.load();
+        let mirror_fn = mirror_guard.as_deref();
+
+        // Reserve a contiguous sequence number block for this batch with a single atomic op.
+        let base_seq = flow
+            .next_seq
+            .fetch_add(batch_count as u64, Ordering::Relaxed);
+        let mut sent_pkts: u64 = 0;
+
+        for i in 0..batch_count {
+            let seq_no = base_seq.wrapping_add(i as u64);
+            let tx_ts_ns = inner.epoch.elapsed().as_nanos() as u64;
+            let Some(frame) = builder.build_frame(cfg, &tunnel, ip_id, seq_no, tx_ts_ns) else {
+                continue;
+            };
+            ip_id = ip_id.wrapping_add(1);
+
+            let send_res = if use_connected_send {
+                tx_socket.send(frame)
+            } else {
+                tx_socket.send_to(frame, peer_dl_addr)
+            };
+
+            match send_res {
+                Ok(_) => {
+                    if let Some(mirror) = mirror_fn {
+                        mirror(worker_local_addr, peer_dl_addr, frame, false);
+                    }
+                    sent_pkts += 1;
+                }
+                Err(err) => {
+                    trace!(
+                        flow_id = cfg.flow_id,
+                        worker = worker_idx,
+                        error = %err,
+                        "blocking flow UDP send failed"
+                    );
+                    std::thread::yield_now();
                 }
             }
-            RateMode::Burst {
-                peak_bps,
-                on_ms,
-                off_ms,
-            } => {
-                let cycle_ms = on_ms.saturating_add(off_ms).max(1);
-                let pos_ms = (flow.started_at.elapsed().as_millis() as u64) % cycle_ms;
-                if off_ms > 0 && pos_ms >= on_ms {
-                    let remaining_off = (cycle_ms - pos_ms).min(10);
-                    tokio::select! {
-                        biased;
-                        _ = stop_rx.changed() => break,
-                        _ = shutdown_rx.changed() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(remaining_off)) => {}
-                    }
-                    last_refill = Instant::now();
-                    tokens_bytes = wire_pkt_len as f64;
-                    continue;
-                }
+        }
 
-                let rate_bytes_per_sec = (peak_bps as f64 / 8.0).max(1.0);
-                let max_burst =
-                    (wire_pkt_len as f64 * 8.0).max(rate_bytes_per_sec * 0.02);
-                let now = Instant::now();
-                let dt = now.saturating_duration_since(last_refill).as_secs_f64();
-                last_refill = now;
-                tokens_bytes = (tokens_bytes + dt * rate_bytes_per_sec).min(max_burst);
+        pacer.consume(batch_count);
 
-                let mut sent_in_batch = 0u32;
-                while tokens_bytes >= wire_pkt_len as f64 && sent_in_batch < 16 {
-                    if *stop_rx.borrow() || *shutdown_rx.borrow() {
-                        break;
-                    }
-                    if send_one_flow_packet(
-                        &inner,
-                        &flow,
-                        &mut pkt_buf,
-                        &mut payload_buf,
-                        seq_no,
-                        ip_id,
-                    )
-                    .await
-                    {
-                        seq_no = seq_no.wrapping_add(1);
-                        ip_id = ip_id.wrapping_add(1);
-                    }
-                    tokens_bytes -= wire_pkt_len as f64;
-                    sent_in_batch += 1;
-                }
-
-                if tokens_bytes < wire_pkt_len as f64 {
-                    let deficit = wire_pkt_len as f64 - tokens_bytes;
-                    let wait_secs = (deficit / rate_bytes_per_sec).min(0.005);
-                    let wait = Duration::from_secs_f64(wait_secs);
-                    if wait >= Duration::from_millis(1) {
-                        tokio::select! {
-                            biased;
-                            _ = stop_rx.changed() => break,
-                            _ = shutdown_rx.changed() => break,
-                            _ = tokio::time::sleep(wait) => {}
-                        }
-                    } else {
-                        tokio::task::yield_now().await;
-                    }
-                } else {
-                    tokio::task::yield_now().await;
-                }
-            }
-            RateMode::MaxRate => {
-                for _ in 0..32 {
-                    if *stop_rx.borrow() || *shutdown_rx.borrow() {
-                        break;
-                    }
-                    if let Some(dl) = deadline {
-                        if Instant::now() >= dl {
-                            break;
-                        }
-                    }
-                    if send_one_flow_packet(
-                        &inner,
-                        &flow,
-                        &mut pkt_buf,
-                        &mut payload_buf,
-                        seq_no,
-                        ip_id,
-                    )
-                    .await
-                    {
-                        seq_no = seq_no.wrapping_add(1);
-                        ip_id = ip_id.wrapping_add(1);
-                    }
-                }
-                tokio::task::yield_now().await;
-            }
+        if sent_pkts > 0 {
+            let sent_inner_bytes = sent_pkts * inner_len_u64;
+            tunnel.counters.record_dl_batch(sent_pkts, sent_inner_bytes);
+            flow.tx_packets.fetch_add(sent_pkts, Ordering::Relaxed);
+            flow.tx_bytes.fetch_add(sent_inner_bytes, Ordering::Relaxed);
         }
     }
 
     flow.signal_stop();
 }
 
-async fn send_one_flow_packet(
-    inner: &UserPlaneInner,
-    flow: &FlowRuntime,
-    pkt_buf: &mut [u8],
-    payload_buf: &mut [u8],
-    seq_no: u64,
-    ip_id: u16,
-) -> bool {
-    // Lock-free atomic pointer load -> picks up EN-DC MeNB->SgNB switches on the very next packet!
-    let tunnel = flow.tunnel_slot.load();
-    let dst_ip = match tunnel.ue_ip {
-        IpAddr::V4(v4) => v4,
-        IpAddr::V6(_) => return false,
+/// Cooperative async Tokio TX loop for single-worker low-rate flows (`< 50 Mbps`).
+///
+/// Shares the exact same zero-allocation [`UdpMmetPacketTemplate`] + O(1) incremental checksum
+/// and [`RatePacer`] token bucket, and responds instantaneously to live [`GtpuUserPlane::update_flow_rate`].
+async fn run_flow_tx_loop_async(
+    inner: Arc<UserPlaneInner>,
+    flow: Arc<FlowRuntime>,
+    mut stop_rx: watch::Receiver<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut rate_rx: watch::Receiver<u64>,
+) {
+    let cfg = &flow.config;
+    let deadline = cfg
+        .duration_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| flow.started_at + Duration::from_millis(ms));
+
+    let initial_tunnel = flow.tunnel_slot.load_full();
+    let Ok(mut builder) = FlowPacketBuilder::new(cfg, &initial_tunnel) else {
+        flow.signal_stop();
+        return;
     };
 
-    let tx_ts_ns = inner.epoch.elapsed().as_nanos() as u64;
-    if payload_buf.len() >= MMET_HEADER_LEN {
-        let probe = MmetProbeHeader::new(flow.config.flow_id, seq_no, tx_ts_ns);
-        let _ = probe.encode_into(payload_buf);
-    }
-
-    let inner_res = match flow.config.protocol {
-        TrafficProtocol::Udp => write_ipv4_udp_packet_into(
-            flow.config.src_ip,
-            dst_ip,
-            tunnel.dscp,
-            ip_id,
-            flow.config.src_port,
-            flow.config.dst_port,
-            payload_buf,
-            &mut pkt_buf[GTPU_MANDATORY_HEADER_LEN..],
-        ),
-        TrafficProtocol::IcmpEcho => write_ipv4_icmp_echo_into(
-            ICMP_TYPE_ECHO_REQUEST,
-            flow.config.src_ip,
-            dst_ip,
-            tunnel.dscp,
-            ip_id,
-            (flow.config.flow_id & 0xFFFF) as u16,
-            (seq_no & 0xFFFF) as u16,
-            payload_buf,
-            &mut pkt_buf[GTPU_MANDATORY_HEADER_LEN..],
-        ),
+    let wire_pkt_len = builder.wire_len();
+    let inner_len_u64 = builder.inner_len() as u64;
+    let mut cached_rate_gen = flow.rate_generation.load(Ordering::Acquire);
+    let initial_mode = **flow.rate_mode.load();
+    let mut pacer = RatePacer::new(initial_mode, wire_pkt_len, 1);
+    let mut timer_guard = if is_high_rate(&initial_mode) {
+        Some(TimerResolutionGuard::acquire_1ms())
+    } else {
+        None
     };
 
-    let Ok(inner_len) = inner_res else {
-        return false;
-    };
+    let mut cached_tunnel_gen = initial_tunnel.active_generation;
+    let mut ip_id: u16 = 1;
+    let mut batch_counter: u64 = 0;
 
-    if write_g_pdu_header(
-        tunnel.peer_dl_teid,
-        inner_len,
-        &mut pkt_buf[..GTPU_MANDATORY_HEADER_LEN],
-    )
-    .is_err()
-    {
-        return false;
-    }
-
-    let total_len = GTPU_MANDATORY_HEADER_LEN + inner_len;
-    match inner
-        .socket
-        .send_to(&pkt_buf[..total_len], tunnel.peer_dl_addr)
-        .await
-    {
-        Ok(_) => {
-            inner.mirror_packet(
-                inner.local_addr,
-                tunnel.peer_dl_addr,
-                &pkt_buf[..total_len],
-                false,
+    loop {
+        if *stop_rx.borrow() || *shutdown_rx.borrow() || !flow.running.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                break;
+            }
+        }
+        if (batch_counter & 0x0F) == 0
+            && !inner
+                .tunnels
+                .contains_ul_teid(cfg.target_ul_teid.value())
+        {
+            debug!(
+                flow_id = cfg.flow_id,
+                "stopping async flow because target tunnel was removed"
             );
-            tunnel.counters.record_dl(inner_len as u64);
-            flow.tx_packets.fetch_add(1, Ordering::Relaxed);
-            flow.tx_bytes.fetch_add(inner_len as u64, Ordering::Relaxed);
-            true
+            break;
         }
-        Err(err) => {
-            trace!(flow_id = flow.config.flow_id, error = %err, "flow UDP send_to failed");
-            false
+        batch_counter = batch_counter.wrapping_add(1);
+
+        let current_rate_gen = flow.rate_generation.load(Ordering::Acquire);
+        if current_rate_gen != cached_rate_gen {
+            cached_rate_gen = current_rate_gen;
+            let new_mode = **flow.rate_mode.load();
+            pacer.reset(new_mode, wire_pkt_len, 1);
+            if is_high_rate(&new_mode) {
+                if timer_guard.is_none() {
+                    timer_guard = Some(TimerResolutionGuard::acquire_1ms());
+                }
+            } else {
+                timer_guard = None;
+            }
+        }
+
+        match pacer.poll_async() {
+            PacerAction::Send(batch_count) => {
+                let tunnel = flow.tunnel_slot.load();
+                if tunnel.active_generation != cached_tunnel_gen {
+                    cached_tunnel_gen = tunnel.active_generation;
+                    builder.sync_tunnel(&tunnel);
+                }
+                let peer_dl_addr = tunnel.peer_dl_addr;
+                let mirror_guard = inner.pcap_mirror.load();
+                let mirror_fn = mirror_guard.as_deref();
+
+                let mut sent_pkts: u64 = 0;
+                let mut attempted: usize = 0;
+
+                for _ in 0..batch_count {
+                    if *stop_rx.borrow() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    if let Some(dl) = deadline {
+                        if Instant::now() >= dl {
+                            break;
+                        }
+                    }
+                    let seq_no = flow.next_seq.fetch_add(1, Ordering::Relaxed);
+                    let tx_ts_ns = inner.epoch.elapsed().as_nanos() as u64;
+                    let Some(frame) = builder.build_frame(cfg, &tunnel, ip_id, seq_no, tx_ts_ns)
+                    else {
+                        break;
+                    };
+                    ip_id = ip_id.wrapping_add(1);
+                    attempted += 1;
+
+                    match inner.socket.send_to(frame, peer_dl_addr).await {
+                        Ok(_) => {
+                            if let Some(mirror) = mirror_fn {
+                                mirror(inner.local_addr, peer_dl_addr, frame, false);
+                            }
+                            sent_pkts += 1;
+                        }
+                        Err(err) => {
+                            trace!(flow_id = cfg.flow_id, error = %err, "async flow UDP send_to failed");
+                        }
+                    }
+                }
+
+                pacer.consume(attempted);
+                if sent_pkts > 0 {
+                    let sent_inner_bytes = sent_pkts * inner_len_u64;
+                    tunnel.counters.record_dl_batch(sent_pkts, sent_inner_bytes);
+                    flow.tx_packets.fetch_add(sent_pkts, Ordering::Relaxed);
+                    flow.tx_bytes.fetch_add(sent_inner_bytes, Ordering::Relaxed);
+                }
+
+                if pacer.rate_mode() == RateMode::MaxRate {
+                    tokio::task::yield_now().await;
+                }
+            }
+            PacerAction::Sleep(wait) => {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break,
+                    _ = shutdown_rx.changed() => break,
+                    _ = rate_rx.changed() => {}
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+            PacerAction::Yield => {
+                tokio::task::yield_now().await;
+            }
         }
     }
+
+    drop(timer_guard);
+    flow.signal_stop();
 }
 
 #[cfg(test)]
@@ -2051,5 +2392,261 @@ mod tests {
             .await
             .expect("bridge task join timeout")
             .expect("bridge task clean exit");
+    }
+
+    #[tokio::test]
+    async fn update_flow_rate_live_step_up_and_step_down_on_running_flow() {
+        let up = GtpuUserPlane::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind GtpuUserPlane");
+
+        // Bind a peer socket so localhost UDP packets have a valid destination.
+        let peer = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind peer");
+        let peer_addr = peer.local_addr().expect("peer addr");
+
+        // Drain peer in background so kernel RX buffers don't stall anything.
+        let drain_stop = Arc::new(AtomicBool::new(false));
+        let drain_stop_clone = Arc::clone(&drain_stop);
+        let drain_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while !drain_stop_clone.load(Ordering::Relaxed) {
+                let _ = tokio::time::timeout(Duration::from_millis(20), peer.recv_from(&mut buf))
+                    .await;
+            }
+        });
+
+        let ul_teid = up.tunnels().allocate_teid();
+        up.tunnels()
+            .create_tunnel(TunnelEntry::new(
+                ul_teid,
+                peer_addr,
+                Teid(0x1111_0001),
+                IpAddr::V4(Ipv4Addr::new(10, 45, 0, 77)),
+                Imsi::new("001010000000777").expect("valid imsi"),
+                Ebi::DEFAULT,
+                Qci::DEFAULT_INTERNET,
+                UserPlaneMode::BuiltinGenerator,
+            ))
+            .expect("create tunnel");
+
+        // Validation & not-found error paths
+        assert!(matches!(
+            up.update_flow_rate(999, RateMode::Cbr { bps: 10_000_000 }),
+            Err(GtpuError::FlowNotFound { flow_id: 999 })
+        ));
+        assert!(matches!(
+            up.update_flow_rate(999, RateMode::Cbr { bps: 0 }),
+            Err(GtpuError::InvalidFlowConfig { .. })
+        ));
+
+        // 1. High-rate dedicated OS thread flow: start at 50 Mbps -> step up to 250 Mbps -> step down to 2 Mbps
+        let flow_id = 501;
+        let cfg = TrafficFlowConfig {
+            flow_id,
+            target_ul_teid: ul_teid,
+            protocol: TrafficProtocol::Udp,
+            payload_size: 1360,
+            rate_mode: RateMode::Cbr { bps: 50_000_000 },
+            duration_ms: None,
+            src_ip: Ipv4Addr::new(10, 200, 0, 1),
+            src_port: 5201,
+            dst_port: 5202,
+            echo_loopback: false,
+        };
+        up.start_flow_with_workers(cfg, 2)
+            .expect("start dedicated high-rate flow");
+        assert_eq!(
+            up.flow_rate_mode(flow_id),
+            Some(RateMode::Cbr { bps: 50_000_000 })
+        );
+
+        // Phase 1: 50 Mbps for 150 ms
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let p1 = up.flow_stats(flow_id).expect("stats p1").tx_packets;
+
+        // Phase 2: Step up live to 250 Mbps (5x) for 150 ms
+        up.update_flow_rate(flow_id, RateMode::Cbr { bps: 250_000_000 })
+            .expect("step up flow rate");
+        assert_eq!(
+            up.flow_rate_mode(flow_id),
+            Some(RateMode::Cbr { bps: 250_000_000 })
+        );
+        let p2_start = up.flow_stats(flow_id).expect("stats p2_start").tx_packets;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let p2_delta = up
+            .flow_stats(flow_id)
+            .expect("stats p2_end")
+            .tx_packets
+            .saturating_sub(p2_start);
+
+        // Phase 3: Step down live to 2 Mbps (125x lower) for 150 ms
+        up.update_flow_rate(flow_id, RateMode::Cbr { bps: 2_000_000 })
+            .expect("step down flow rate");
+        tokio::time::sleep(Duration::from_millis(20)).await; // settle
+        let p3_start = up.flow_stats(flow_id).expect("stats p3_start").tx_packets;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let p3_delta = up
+            .flow_stats(flow_id)
+            .expect("stats p3_end")
+            .tx_packets
+            .saturating_sub(p3_start);
+
+        assert!(
+            p2_delta > p1 * 2,
+            "expected live step-up 50->250 Mbps to increase packets significantly: p1={p1}, p2_delta={p2_delta}"
+        );
+        assert!(
+            p3_delta * 5 < p2_delta,
+            "expected live step-down 250->2 Mbps to drop packets sharply: p2_delta={p2_delta}, p3_delta={p3_delta}"
+        );
+
+        // 2. Also verify live update on a low-rate async Tokio flow (1 Mbps -> 20 Mbps)
+        let async_flow_id = 502;
+        up.start_flow(TrafficFlowConfig {
+            flow_id: async_flow_id,
+            target_ul_teid: ul_teid,
+            protocol: TrafficProtocol::Udp,
+            payload_size: 256,
+            rate_mode: RateMode::Cbr { bps: 1_000_000 },
+            duration_ms: None,
+            src_ip: Ipv4Addr::new(10, 200, 0, 1),
+            src_port: 6001,
+            dst_port: 6002,
+            echo_loopback: false,
+        })
+        .expect("start low-rate async flow");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let a1 = up.flow_stats(async_flow_id).expect("async p1").tx_packets;
+        up.update_flow_rate(async_flow_id, RateMode::Cbr { bps: 20_000_000 })
+            .expect("step up async flow");
+        let a2_start = up.flow_stats(async_flow_id).expect("async p2_start").tx_packets;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let a2_delta = up
+            .flow_stats(async_flow_id)
+            .expect("async p2_end")
+            .tx_packets
+            .saturating_sub(a2_start);
+        assert!(
+            a2_delta > a1 * 3,
+            "expected async live step-up 1->20 Mbps: a1={a1}, a2_delta={a2_delta}"
+        );
+
+        drain_stop.store(true, Ordering::Relaxed);
+        up.shutdown().await;
+        let _ = drain_task.await;
+    }
+
+    #[tokio::test]
+    async fn multi_worker_high_rate_flow_checksums_and_live_endc_switch() {
+        use crate::packet::{udp_ipv4_checksum, verify_internet_checksum};
+        use std::collections::HashSet;
+
+        let up = GtpuUserPlane::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind GtpuUserPlane");
+        up.set_default_tx_workers(4);
+        assert_eq!(up.default_tx_workers(), 4);
+
+        let peer1 = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind peer1");
+        let peer1_addr = peer1.local_addr().expect("peer1 addr");
+
+        let peer2 = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind peer2");
+        let peer2_addr = peer2.local_addr().expect("peer2 addr");
+
+        let ul_teid = up.tunnels().allocate_teid();
+        let menb_teid = Teid(0x2222_1111);
+        let sgnb_teid = Teid(0x3333_2222);
+        let ue_ip = Ipv4Addr::new(10, 45, 1, 9);
+
+        up.tunnels()
+            .create_tunnel(TunnelEntry::new(
+                ul_teid,
+                peer1_addr,
+                menb_teid,
+                IpAddr::V4(ue_ip),
+                Imsi::new("001010000000888").expect("valid imsi"),
+                Ebi::DEFAULT,
+                Qci::DEFAULT_INTERNET,
+                UserPlaneMode::BuiltinGenerator,
+            ))
+            .expect("create tunnel");
+
+        let flow_id = 808;
+        up.start_flow(TrafficFlowConfig {
+            flow_id,
+            target_ul_teid: ul_teid,
+            protocol: TrafficProtocol::Udp,
+            payload_size: 1360,
+            rate_mode: RateMode::Cbr { bps: 100_000_000 },
+            duration_ms: None,
+            src_ip: Ipv4Addr::new(10, 200, 0, 9),
+            src_port: 5201,
+            dst_port: 5202,
+            echo_loopback: false,
+        })
+        .expect("start 4-worker high-rate flow");
+
+        // Validate 64 packets on peer1: GTP-U TEID, IPv4 checksum, RFC 768 UDP checksum, unique MMET seq_no!
+        let mut buf = [0u8; 2048];
+        let mut seen_seqs = HashSet::new();
+        for _ in 0..64 {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer1.recv_from(&mut buf))
+                .await
+                .expect("peer1 recv timeout")
+                .expect("peer1 recv");
+            let gtpu = GtpuPacket::decode(&buf[..n]).expect("decode gtpu");
+            assert_eq!(gtpu.header.msg_type, GtpuMessageType::GPdu);
+            assert_eq!(gtpu.header.teid, menb_teid);
+            assert!(verify_internet_checksum(&gtpu.payload[..IPV4_HEADER_LEN]));
+            let udp = parse_ipv4_udp_packet(&gtpu.payload).expect("parse inner udp");
+            let udp_raw = &gtpu.payload[IPV4_HEADER_LEN..];
+            assert_eq!(
+                udp.checksum,
+                udp_ipv4_checksum(udp.ipv4.src_ip, udp.ipv4.dst_ip, udp_raw),
+                "O(1) incremental UDP checksum must match full RFC 768 checksum"
+            );
+            let probe = MmetProbeHeader::decode(udp.payload).expect("decode MMET");
+            assert_eq!(probe.flow_id, flow_id);
+            assert!(
+                seen_seqs.insert(probe.seq_no),
+                "multi-worker TX must not emit duplicate seq_no {}",
+                probe.seq_no
+            );
+        }
+
+        // Live EN-DC switch while 4 OS TX threads are blasting at 100 Mbps!
+        up.switch_dl_endpoint_with_end_marker(ul_teid, peer2_addr, sgnb_teid, 1)
+            .await
+            .expect("live EN-DC switch");
+
+        let mut sgnb_seen = 0usize;
+        while sgnb_seen < 16 {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer2.recv_from(&mut buf))
+                .await
+                .expect("peer2 recv timeout")
+                .expect("peer2 recv");
+            let gtpu = GtpuPacket::decode(&buf[..n]).expect("decode sgnb gtpu");
+            assert_eq!(gtpu.header.msg_type, GtpuMessageType::GPdu);
+            assert_eq!(gtpu.header.teid, sgnb_teid);
+            let udp = parse_ipv4_udp_packet(&gtpu.payload).expect("parse sgnb udp");
+            let udp_raw = &gtpu.payload[IPV4_HEADER_LEN..];
+            assert_eq!(
+                udp.checksum,
+                udp_ipv4_checksum(udp.ipv4.src_ip, udp.ipv4.dst_ip, udp_raw)
+            );
+            sgnb_seen += 1;
+        }
+
+        let stats = up.stop_flow(flow_id).expect("stop flow");
+        assert_eq!(stats.tunnel_switches, 1);
+        assert!(stats.tx_packets >= 80);
+
+        up.shutdown().await;
     }
 }

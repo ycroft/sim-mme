@@ -11,15 +11,29 @@ use std::time::Duration;
 
 use mme_api::spawn_api_server;
 use mme_common::{
-    AuthAlgorithm, Ebi, Imsi, MmeConfig, PlmnId, Qci, SubscriberRecord, Teid,
+    AuthAlgorithm, CipheringAlgorithm, Ebi, Imsi, IntegrityAlgorithm, MmeConfig, PlmnId, Qci,
+    SubscriberRecord, Tai, Teid,
 };
 use mme_core::{MmeEngine, SignalingEvent};
-use mme_crypto::compute_opc;
+use mme_crypto::{
+    compute_opc, derive_kasme, derive_knas_enc, derive_knas_int, milenage_f1_f5, sqn_to_bytes,
+};
 use mme_fault::{FaultAction, FaultMatcher, FaultRule, HitRange, HookPoint};
-use mme_gtpu::{GtpuUserPlane, TunnelEntry, UserPlaneMode};
+use mme_gtpu::{GtpuUserPlane, RateMode, TunnelEntry, UserPlaneMode};
+use mme_nas::{
+    ActivateDefaultEpsBearerContextAccept, AttachComplete, AttachRequest, EmmMessage,
+    EpsAttachType, EpsMobileIdentity, EsmMessage, NasPdu as NasWirePdu, NasSecurityState,
+    PdnConnectivityRequest, PdnRequestType, PdnType, PlainNasMessage, SecurityHeaderType,
+    SecurityModeComplete, UeAdditionalSecurityCapability, UeNetworkCapability,
+};
 use mme_s1ap::{
-    EnbId, GlobalEnbId, PagingDrx, Reset, S1SetupRequest, S1SetupResponse, S1apPdu,
-    SupportedTaItem,
+    Cause, CauseNas, DownlinkNasTransport, ERabModifyRequest, ERabReleaseCommand,
+    ERabSetupItemCtxtSuRes, ERabSetupRequest, EnbId, EutranCgi, GlobalEnbId, GtpTeid,
+    InitialContextSetupRequest, InitialContextSetupResponse, InitialUeMessage,
+    MmeConfigurationUpdate, NasPdu as S1apNasPdu, OverloadAction, OverloadResponse,
+    OverloadStart, OverloadStop, PagingDrx, Reset, RrcEstablishmentCause, S1SetupRequest,
+    S1SetupResponse, S1apPdu, SecurityKey, SupportedTaItem, TransportLayerAddress,
+    UeContextModificationRequest, UplinkNasTransport,
 };
 use mme_transport::{
     MemoryHub, SctpAssociation, SctpMessage, UserspaceSctpClient, UserspaceSctpConfig,
@@ -510,6 +524,39 @@ async fn rest_api_pcap_metrics_webui_traffic_and_ws_events_end_to_end() {
     assert_eq!(list_flows.status, 200);
     assert_eq!(list_flows.json()["data"].as_array().expect("flows").len(), 1);
 
+    // Live rate update via rate_mbps (MmeClient style) and explicit rate_mode
+    let patch_mbps = http_request(
+        api_addr,
+        "PATCH",
+        &format!("/api/v1/traffic/flows/{flow_id}"),
+        Some(&json!({ "rate_mbps": 5.0 })),
+    )
+    .await;
+    assert_eq!(patch_mbps.status, 200);
+    assert_eq!(patch_mbps.json()["data"]["flow_id"], flow_id);
+    assert_eq!(patch_mbps.json()["data"]["rate_mode"]["Cbr"]["bps"], 5_000_000);
+    assert_eq!(
+        gtpu.flow_rate_mode(flow_id),
+        Some(RateMode::Cbr { bps: 5_000_000 })
+    );
+
+    let patch_mode = http_request(
+        api_addr,
+        "PATCH",
+        &format!("/api/v1/traffic/flows/{flow_id}"),
+        Some(&json!({ "rate_mode": { "Cbr": { "bps": 2_500_000 } } })),
+    )
+    .await;
+    assert_eq!(patch_mode.status, 200);
+    assert_eq!(
+        patch_mode.json()["data"]["rate_mode"]["Cbr"]["bps"],
+        2_500_000
+    );
+    assert_eq!(
+        gtpu.flow_rate_mode(flow_id),
+        Some(RateMode::Cbr { bps: 2_500_000 })
+    );
+
     let stop_flow = http_request(
         api_addr,
         "DELETE",
@@ -604,11 +651,17 @@ async fn rest_api_pcap_metrics_webui_traffic_and_ws_events_end_to_end() {
     // 7. Embedded Web UI Assets
     let ui_html = http_request(api_addr, "GET", "/", None).await;
     assert_eq!(ui_html.status, 200);
-    assert!(ui_html.text().contains("MME Simulator"));
+    let html_text = ui_html.text();
+    assert!(html_text.contains("MME Simulator"));
+    assert!(html_text.contains("ue-bearer-qci"));
 
     let ui_js = http_request(api_addr, "GET", "/assets/app.js", None).await;
     assert_eq!(ui_js.status, 200);
-    assert!(ui_js.text().contains("/api/v1/ws/events"));
+    let js_text = ui_js.text();
+    assert!(js_text.contains("/api/v1/ws/events"));
+    assert!(js_text.contains("/disconnect"));
+    assert!(js_text.contains("/bearers"));
+    assert!(js_text.contains("data-flow-rate-apply"));
 
     let ui_css = http_request(api_addr, "GET", "/assets/style.css", None).await;
     assert_eq!(ui_css.status, 200);
@@ -793,7 +846,562 @@ async fn web_ui_disabled_error_envelopes_and_subscriber_record_wire_roundtrip() 
     assert_eq!(bad_flow.status, 400);
     assert_eq!(bad_flow.json()["code"], 400);
 
+    // Phase 2 route validation & 404 envelopes
+    for (method, path, body, expected_status) in [
+        ("POST", "/api/v1/ues/001010000000099/bearers", Some(json!({ "qci": 0 })), 400u16),
+        ("POST", "/api/v1/ues/001010000000099/bearers", Some(json!({ "qci": 1 })), 404u16),
+        ("PATCH", "/api/v1/ues/001010000000099/bearers/4", Some(json!({ "qci": 5 })), 400u16),
+        ("PATCH", "/api/v1/ues/001010000000099/bearers/6", Some(json!({ "qci": 0 })), 400u16),
+        ("PATCH", "/api/v1/ues/001010000000099/bearers/6", Some(json!({ "qci": 5 })), 404u16),
+        ("DELETE", "/api/v1/ues/001010000000099/bearers/16", None, 400u16),
+        ("DELETE", "/api/v1/ues/001010000000099/bearers/6", None, 404u16),
+        (
+            "POST",
+            "/api/v1/ues/001010000000099/modify-context",
+            Some(json!({ "security_key_hex": "deadbeef" })),
+            400u16,
+        ),
+        (
+            "POST",
+            "/api/v1/ues/001010000000099/modify-context",
+            Some(json!({ "ue_ambr_dl": 1_000_000_000u64, "ue_ambr_ul": 500_000_000u64 })),
+            404u16,
+        ),
+        (
+            "POST",
+            "/api/v1/enbs/0x99999/disconnect",
+            Some(json!({ "mode": "bogus" })),
+            400u16,
+        ),
+        ("POST", "/api/v1/enbs/0x99999/disconnect", Some(json!({})), 404u16),
+        ("POST", "/api/v1/enbs/0x99999/config-update", None, 404u16),
+        (
+            "POST",
+            "/api/v1/enbs/0x99999/overload",
+            Some(json!({ "active": true, "overload_action": "unknown_action" })),
+            400u16,
+        ),
+        (
+            "POST",
+            "/api/v1/enbs/0x99999/overload",
+            Some(json!({ "active": false })),
+            404u16,
+        ),
+        ("PATCH", "/api/v1/traffic/flows/999", Some(json!({})), 400u16),
+        (
+            "PATCH",
+            "/api/v1/traffic/flows/999",
+            Some(json!({ "rate_mbps": -2.0 })),
+            400u16,
+        ),
+        (
+            "PATCH",
+            "/api/v1/traffic/flows/999",
+            Some(json!({ "rate_mbps": 5.0 })),
+            404u16,
+        ),
+    ] {
+        let resp = http_request(api_addr, method, path, body.as_ref()).await;
+        assert_eq!(
+            resp.status, expected_status,
+            "{method} {path} body={body:?} resp={}",
+            resp.text()
+        );
+        let j = resp.json();
+        assert_eq!(j["code"], i32::from(expected_status));
+        assert!(j["data"].is_null());
+    }
+
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), api_handle).await;
+    gtpu.shutdown().await;
+}
+
+async fn send_s1ap(enb: &dyn SctpAssociation, stream: u16, pdu: &S1apPdu) {
+    enb.send(SctpMessage::s1ap(stream, pdu.encode().expect("encode s1ap")))
+        .await
+        .expect("send s1ap");
+}
+
+async fn recv_s1ap(enb: &dyn SctpAssociation) -> S1apPdu {
+    let msg = tokio::time::timeout(Duration::from_secs(3), enb.recv())
+        .await
+        .expect("recv s1ap timeout")
+        .expect("recv s1ap");
+    S1apPdu::decode(&msg.payload).expect("decode s1ap")
+}
+
+async fn attach_ue_over_sctp(
+    enb: &dyn SctpAssociation,
+    sub: &SubscriberRecord,
+    enb_ue_s1ap_id: u32,
+    tai: Tai,
+    ecgi: EutranCgi,
+) {
+    let opc = sub.opc.expect("opc");
+    let pdn_req = EsmMessage::PdnConnectivityRequest(PdnConnectivityRequest {
+        ebi: 0,
+        pti: 1,
+        request_type: PdnRequestType::InitialRequest,
+        pdn_type: PdnType::Ipv4,
+        esm_info_transfer_flag: None,
+        apn: Some("internet".to_string()),
+        pco: None,
+        device_properties: None,
+        epco: None,
+    })
+    .encode()
+    .expect("encode pdn req");
+
+    let mut ue_net_cap = UeNetworkCapability::from_algorithms(0xF0, 0xF0);
+    ue_net_cap.set_dcnr(true);
+
+    let attach_req = AttachRequest {
+        attach_type: EpsAttachType::EpsAttach,
+        ksi: 7,
+        mobile_identity: EpsMobileIdentity::Imsi(sub.imsi.clone()),
+        ue_network_capability: ue_net_cap,
+        esm_message_container: pdn_req.to_vec(),
+        old_p_tmsi_signature: None,
+        additional_guti: None,
+        last_visited_registered_tai: None,
+        drx_parameter: None,
+        ms_network_capability: None,
+        old_lai: None,
+        tmsi_status: None,
+        ms_classmark_2: None,
+        ms_classmark_3: None,
+        supported_codecs: None,
+        additional_update_type: None,
+        voice_domain_preference: None,
+        device_properties: None,
+        old_guti_type: None,
+        ms_network_feature_support: None,
+        ue_additional_security_capability: Some(UeAdditionalSecurityCapability::new([
+            0xF0, 0x00, 0xF0, 0x00,
+        ])),
+    };
+
+    send_s1ap(
+        enb,
+        1,
+        &InitialUeMessage {
+            enb_ue_s1ap_id,
+            nas_pdu: S1apNasPdu::new(
+                EmmMessage::AttachRequest(attach_req)
+                    .encode()
+                    .expect("encode attach"),
+            ),
+            tai,
+            eutran_cgi: ecgi,
+            rrc_establishment_cause: RrcEstablishmentCause::MoSignalling,
+            s_tmsi: None,
+            gummei: None,
+        }
+        .to_pdu(),
+    )
+    .await;
+
+    let dl_auth = DownlinkNasTransport::from_pdu(&recv_s1ap(enb).await).expect("AuthReq");
+    let mme_ue_id = dl_auth.mme_ue_s1ap_id;
+    let rand = match NasWirePdu::decode(dl_auth.nas_pdu.as_bytes()).expect("nas") {
+        NasWirePdu::Plain(PlainNasMessage::Emm(EmmMessage::AuthenticationRequest {
+            rand,
+            ..
+        })) => rand,
+        other => panic!("expected AuthReq, got {other:?}"),
+    };
+
+    let sqn_bytes = sqn_to_bytes(sub.sqn + 32).expect("sqn");
+    let mil = milenage_f1_f5(&sub.k, &opc, &rand, &sqn_bytes, &sub.amf);
+    let mut sqn_xor_ak = [0u8; 6];
+    for i in 0..6 {
+        sqn_xor_ak[i] = sqn_bytes[i] ^ mil.ak[i];
+    }
+    let kasme = derive_kasme(&mil.ck, &mil.ik, &tai.plmn.to_tbcd_bytes(), &sqn_xor_ak);
+
+    send_s1ap(
+        enb,
+        1,
+        &UplinkNasTransport {
+            mme_ue_s1ap_id: mme_ue_id,
+            enb_ue_s1ap_id,
+            nas_pdu: S1apNasPdu::new(
+                EmmMessage::AuthenticationResponse {
+                    res: mil.res.to_vec(),
+                }
+                .encode()
+                .expect("auth resp"),
+            ),
+            eutran_cgi: ecgi,
+            tai,
+        }
+        .to_pdu(),
+    )
+    .await;
+
+    let dl_smc = DownlinkNasTransport::from_pdu(&recv_s1ap(enb).await).expect("SMC");
+    let mut ue_sec = NasSecurityState::new(
+        derive_knas_enc(&kasme, CipheringAlgorithm::Eea2),
+        derive_knas_int(&kasme, IntegrityAlgorithm::Eia2),
+        CipheringAlgorithm::Eea2,
+        IntegrityAlgorithm::Eia2,
+        0,
+    );
+    assert!(
+        ue_sec
+            .unprotect_dl(dl_smc.nas_pdu.as_bytes())
+            .expect("verify SMC")
+            .mac_verified
+    );
+
+    let smc_comp_plain = EmmMessage::SecurityModeComplete(SecurityModeComplete {
+        imeisv: None,
+        replayed_nas_message_container: None,
+    })
+    .encode()
+    .expect("smc comp");
+    let smc_comp_wire = ue_sec
+        .protect_ul(
+            SecurityHeaderType::IntegrityProtectedAndCipheredNewSecCtx,
+            &smc_comp_plain,
+        )
+        .expect("protect smc comp");
+    send_s1ap(
+        enb,
+        1,
+        &UplinkNasTransport {
+            mme_ue_s1ap_id: mme_ue_id,
+            enb_ue_s1ap_id,
+            nas_pdu: S1apNasPdu::new(smc_comp_wire),
+            eutran_cgi: ecgi,
+            tai,
+        }
+        .to_pdu(),
+    )
+    .await;
+
+    let icsr = InitialContextSetupRequest::from_pdu(&recv_s1ap(enb).await).expect("ICSR");
+    let aa_wire = icsr.e_rabs_to_be_setup[0]
+        .nas_pdu
+        .as_ref()
+        .expect("AttachAccept");
+    assert!(
+        ue_sec
+            .unprotect_dl(aa_wire)
+            .expect("decrypt AttachAccept")
+            .mac_verified
+    );
+
+    send_s1ap(
+        enb,
+        1,
+        &InitialContextSetupResponse {
+            mme_ue_s1ap_id: mme_ue_id,
+            enb_ue_s1ap_id,
+            e_rabs_setup: vec![ERabSetupItemCtxtSuRes {
+                e_rab_id: Ebi::DEFAULT.value(),
+                transport_layer_address: TransportLayerAddress::from_ipv4(Ipv4Addr::LOCALHOST),
+                gtp_teid: GtpTeid(0x2233_4455),
+            }],
+            e_rabs_failed_to_setup: None,
+        }
+        .to_pdu(),
+    )
+    .await;
+
+    let act_acc = EsmMessage::ActivateDefaultEpsBearerContextAccept(
+        ActivateDefaultEpsBearerContextAccept {
+            ebi: Ebi::DEFAULT.value(),
+            pti: 0,
+            pco: None,
+            epco: None,
+        },
+    )
+    .encode()
+    .expect("act acc");
+    let attach_comp_plain = EmmMessage::AttachComplete(AttachComplete {
+        esm_message_container: act_acc.to_vec(),
+    })
+    .encode()
+    .expect("attach comp");
+    let attach_comp_wire = ue_sec
+        .protect_ul(
+            SecurityHeaderType::IntegrityProtectedAndCiphered,
+            &attach_comp_plain,
+        )
+        .expect("protect attach comp");
+    send_s1ap(
+        enb,
+        1,
+        &UplinkNasTransport {
+            mme_ue_s1ap_id: mme_ue_id,
+            enb_ue_s1ap_id,
+            nas_pdu: S1apNasPdu::new(attach_comp_wire),
+            eutran_cgi: ecgi,
+            tai,
+        }
+        .to_pdu(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn phase2_enb_controls_bearer_lifecycle_and_ue_modify_context_end_to_end() {
+    let tmp = TempDirGuard::new("phase2");
+    let cfg = build_test_config(&tmp.path);
+    let gtpu = Arc::new(
+        GtpuUserPlane::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind gtpu"),
+    );
+    let sub = sample_subscriber("001010000000001");
+    let engine = MmeEngine::new(cfg, vec![sub.clone()], Arc::clone(&gtpu)).expect("new engine");
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (api_addr, api_handle) = spawn_api_server(
+        Arc::clone(&engine),
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        false,
+        shutdown_rx.clone(),
+    )
+    .await
+    .expect("spawn api server");
+
+    let hub = Arc::new(MemoryHub::new());
+    let mme_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 36412));
+    let enb1_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42001));
+    let enb2_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42002));
+    let sctp_cfg = UserspaceSctpConfig::default();
+    let listener =
+        UserspaceSctpListener::bind(hub.bind(mme_addr), sctp_cfg.clone()).expect("listener");
+
+    let serve_engine = Arc::clone(&engine);
+    let sctp_shutdown = shutdown_rx.clone();
+    let sctp_task = tokio::spawn(async move {
+        let _ = serve_engine
+            .serve_listener(Box::new(listener), sctp_shutdown)
+            .await;
+    });
+
+    // Connect eNB 0x00201 and run S1Setup
+    let enb1 = UserspaceSctpClient::connect(hub.bind(enb1_addr), mme_addr, sctp_cfg.clone())
+        .await
+        .expect("enb1 connect");
+    let plmn = PlmnId::parse("001", "01").expect("plmn");
+    send_s1ap(
+        &enb1,
+        0,
+        &S1SetupRequest {
+            global_enb_id: GlobalEnbId {
+                plmn,
+                enb_id: EnbId::Macro(0x00201),
+            },
+            enb_name: Some("Phase2-eNB-1".to_string()),
+            supported_tas: vec![SupportedTaItem {
+                tac: 1,
+                broadcast_plmns: vec![plmn],
+            }],
+            default_paging_drx: PagingDrx::V128,
+        }
+        .to_pdu(),
+    )
+    .await;
+    let _ = S1SetupResponse::from_pdu(&recv_s1ap(&enb1).await).expect("S1SetupResponse");
+
+    // Attach UE over S1AP/NAS and wait briefly for AttachComplete processing
+    let tai = Tai::new(plmn, 1);
+    let ecgi = EutranCgi {
+        plmn,
+        cell_id: 0x0012345,
+    };
+    attach_ue_over_sctp(&enb1, &sub, 10, tai, ecgi).await;
+    for _ in 0..20 {
+        if engine
+            .get_ue(&sub.imsi)
+            .is_some_and(|u| u.emm_state == mme_core::EmmState::RegisteredConnected)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. POST /api/v1/ues/:imsi/bearers (including MmeClient arp + tft fields)
+    let create_bearer = http_request(
+        api_addr,
+        "POST",
+        "/api/v1/ues/001010000000001/bearers",
+        Some(&json!({
+            "qci": 1,
+            "arp": 1,
+            "gbr_dl": 64000u64,
+            "gbr_ul": 64000u64,
+            "mbr_dl": 128000u64,
+            "mbr_ul": 128000u64,
+            "tft": { "proto": "udp" }
+        })),
+    )
+    .await;
+    assert_eq!(create_bearer.status, 200, "{}", create_bearer.text());
+    assert_eq!(create_bearer.json()["data"]["ebi"], 6);
+    assert_eq!(create_bearer.json()["data"]["qci"], 1);
+
+    let erab_setup = ERabSetupRequest::from_pdu(&recv_s1ap(&enb1).await).expect("ERabSetupRequest");
+    assert_eq!(erab_setup.e_rabs_to_be_setup.len(), 1);
+    assert_eq!(erab_setup.e_rabs_to_be_setup[0].e_rab_id, 6);
+    assert_eq!(erab_setup.e_rabs_to_be_setup[0].qos.qci, 1);
+
+    // 2. PATCH /api/v1/ues/:imsi/bearers/:ebi
+    let mod_bearer = http_request(
+        api_addr,
+        "PATCH",
+        "/api/v1/ues/001010000000001/bearers/6",
+        Some(&json!({
+            "qci": 2,
+            "gbr_dl": 128000u64,
+            "gbr_ul": 128000u64
+        })),
+    )
+    .await;
+    assert_eq!(mod_bearer.status, 200, "{}", mod_bearer.text());
+    assert_eq!(mod_bearer.json()["data"]["ebi"], 6);
+    assert_eq!(mod_bearer.json()["data"]["qci"], 2);
+
+    let erab_mod =
+        ERabModifyRequest::from_pdu(&recv_s1ap(&enb1).await).expect("ERabModifyRequest");
+    assert_eq!(erab_mod.e_rabs_to_be_modified.len(), 1);
+    assert_eq!(erab_mod.e_rabs_to_be_modified[0].e_rab_id, 6);
+    assert_eq!(erab_mod.e_rabs_to_be_modified[0].qos.qci, 2);
+
+    // 3. DELETE /api/v1/ues/:imsi/bearers/:ebi
+    let del_bearer =
+        http_request(api_addr, "DELETE", "/api/v1/ues/001010000000001/bearers/6", None).await;
+    assert_eq!(del_bearer.status, 200, "{}", del_bearer.text());
+    assert_eq!(del_bearer.json()["data"]["ebi"], 6);
+
+    let erab_rel =
+        ERabReleaseCommand::from_pdu(&recv_s1ap(&enb1).await).expect("ERabReleaseCommand");
+    assert_eq!(erab_rel.e_rabs_to_be_released.len(), 1);
+    assert_eq!(erab_rel.e_rabs_to_be_released[0].e_rab_id, 6);
+    assert_eq!(
+        erab_rel.e_rabs_to_be_released[0].cause,
+        Cause::Nas(CauseNas::NormalRelease)
+    );
+
+    // 4. POST /api/v1/ues/:imsi/modify-context (extended AMBR + 32-byte K_eNB hex)
+    let key_hex = "11".repeat(32);
+    let mod_ctx = http_request(
+        api_addr,
+        "POST",
+        "/api/v1/ues/001010000000001/modify-context",
+        Some(&json!({
+            "ue_ambr_dl": 12_000_000_000u64,
+            "ue_ambr_ul": 2_000_000_000u64,
+            "security_key_hex": key_hex
+        })),
+    )
+    .await;
+    assert_eq!(mod_ctx.status, 200, "{}", mod_ctx.text());
+
+    let ctx_mod = UeContextModificationRequest::from_pdu(&recv_s1ap(&enb1).await)
+        .expect("UeContextModificationRequest");
+    assert_eq!(ctx_mod.security_key, Some(SecurityKey([0x11; 32])));
+    let ambr = ctx_mod.ue_ambr.expect("ue_ambr");
+    assert_eq!(ambr.dl, 10_000_000_000);
+    assert_eq!(ambr.extended_dl, Some(12_000_000_000));
+    assert_eq!(ambr.ul, 2_000_000_000);
+    assert_eq!(ambr.extended_ul, None);
+
+    // 5. POST /api/v1/enbs/:enb_id/config-update
+    let cfg_upd = http_request(api_addr, "POST", "/api/v1/enbs/0x00201/config-update", None).await;
+    assert_eq!(cfg_upd.status, 200, "{}", cfg_upd.text());
+    let mme_cfg_upd =
+        MmeConfigurationUpdate::from_pdu(&recv_s1ap(&enb1).await).expect("MmeConfigurationUpdate");
+    assert_eq!(mme_cfg_upd.mme_name.as_deref(), Some("mme-api-it"));
+
+    // 6. POST /api/v1/enbs/:enb_id/overload (start + stop)
+    let ov_start = http_request(
+        api_addr,
+        "POST",
+        "/api/v1/enbs/0x00201/overload",
+        Some(&json!({
+            "active": true,
+            "overload_action": "reject_rrc_cr_signalling"
+        })),
+    )
+    .await;
+    assert_eq!(ov_start.status, 200, "{}", ov_start.text());
+    let ov_start_pdu = OverloadStart::from_pdu(&recv_s1ap(&enb1).await).expect("OverloadStart");
+    assert_eq!(
+        ov_start_pdu.overload_response,
+        OverloadResponse::OverloadAction(OverloadAction::RejectRrcCrSignalling)
+    );
+
+    let ov_stop = http_request(
+        api_addr,
+        "POST",
+        "/api/v1/enbs/0x00201/overload",
+        Some(&json!({ "active": false })),
+    )
+    .await;
+    assert_eq!(ov_stop.status, 200, "{}", ov_stop.text());
+    let _ov_stop_pdu = OverloadStop::from_pdu(&recv_s1ap(&enb1).await).expect("OverloadStop");
+
+    // 7. POST /api/v1/enbs/:enb_id/disconnect (abort=true on enb1, mode="shutdown" on enb2)
+    let disc1 = http_request(
+        api_addr,
+        "POST",
+        "/api/v1/enbs/0x00201/disconnect",
+        Some(&json!({ "abort": true })),
+    )
+    .await;
+    assert_eq!(disc1.status, 200, "{}", disc1.text());
+    assert_eq!(disc1.json()["data"]["abort"], true);
+    let closed1 = tokio::time::timeout(Duration::from_secs(3), enb1.recv())
+        .await
+        .expect("enb1 abort timeout");
+    assert!(closed1.is_err(), "expected enb1 association to be aborted");
+
+    let enb2 = UserspaceSctpClient::connect(hub.bind(enb2_addr), mme_addr, sctp_cfg)
+        .await
+        .expect("enb2 connect");
+    send_s1ap(
+        &enb2,
+        0,
+        &S1SetupRequest {
+            global_enb_id: GlobalEnbId {
+                plmn,
+                enb_id: EnbId::Macro(0x00202),
+            },
+            enb_name: Some("Phase2-eNB-2".to_string()),
+            supported_tas: vec![SupportedTaItem {
+                tac: 1,
+                broadcast_plmns: vec![plmn],
+            }],
+            default_paging_drx: PagingDrx::V128,
+        }
+        .to_pdu(),
+    )
+    .await;
+    let _ = S1SetupResponse::from_pdu(&recv_s1ap(&enb2).await).expect("S1SetupResponse enb2");
+
+    let disc2 = http_request(
+        api_addr,
+        "POST",
+        "/api/v1/enbs/0x00202/disconnect",
+        Some(&json!({ "mode": "shutdown" })),
+    )
+    .await;
+    assert_eq!(disc2.status, 200, "{}", disc2.text());
+    assert_eq!(disc2.json()["data"]["abort"], false);
+    assert_eq!(disc2.json()["data"]["mode"], "shutdown");
+    let closed2 = tokio::time::timeout(Duration::from_secs(3), enb2.recv())
+        .await
+        .expect("enb2 shutdown timeout");
+    assert!(closed2.is_err(), "expected enb2 association to shut down");
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), api_handle).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), sctp_task).await;
     gtpu.shutdown().await;
 }

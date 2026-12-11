@@ -15,36 +15,47 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use mme_common::{
     CipheringAlgorithm, Ebi, EnbUeS1apId, Guti, Imsi, IntegrityAlgorithm, MmeConfig, MmeUeS1apId,
-    PlmnId, STmsi, SecurityConfig, SubscriberRecord, Tai, Teid,
+    PlmnId, Qci, STmsi, SecurityConfig, SubscriberRecord, Tai, Teid,
 };
 use mme_crypto::{derive_kenb, derive_knas_enc, derive_knas_int, derive_nh};
 use mme_fault::{FaultContext, FaultEngine, FaultOutcome, HookPoint};
 use mme_gtpu::{GtpuUserPlane, TunnelEntry, UserPlaneMode, GTPU_PORT};
 use mme_nas::{
-    emm_msg_type, ActivateDefaultEpsBearerContextRequest, ApnAmbr, AttachAccept, AttachReject,
-    AttachRequest, DetachRequestMo, DetachRequestMt, DetachType, EmmCause, EmmMessage,
-    EpsAttachResult, EpsAttachType, EpsMobileIdentity, EpsNetworkFeatureSupport,
-    EpsQualityOfService, EpsUpdateResult, EpsUpdateTypeValue, EsmMessage, GprsTimer,
-    IdentityRequest, IdentityType, NasPdu as NasWirePdu, NasSecurityAlgorithms, NasSecurityState,
-    PdnAddress, PlainNasMessage, ProtocolConfigurationOptions, SecurityHeaderType,
-    SecurityModeCommand, ServiceReject, TaiList, TrackingAreaUpdateAccept,
-    TrackingAreaUpdateRequest, UeNetworkCapability, UeSecurityCapability,
+    emm_msg_type, esm_msg_type, ActivateDedicatedEpsBearerContextRequest,
+    ActivateDefaultEpsBearerContextRequest, ApnAmbr, AttachAccept, AttachReject, AttachRequest,
+    DeactivateEpsBearerContextRequest, DetachRequestMo, DetachRequestMt, DetachType, EmmCause,
+    EmmMessage, EpsAttachResult, EpsAttachType, EpsMobileIdentity, EpsNetworkFeatureSupport,
+    EpsQosBitrates, EpsQualityOfService, EpsUpdateResult, EpsUpdateTypeValue, EsmCause, EsmMessage,
+    GprsTimer, IdentityRequest, IdentityType, NasPdu as NasWirePdu, NasSecurityAlgorithms,
+    NasSecurityState, PdnAddress, PlainNasMessage, ProtocolConfigurationOptions,
+    SecurityHeaderType, SecurityModeCommand, ServiceReject, TaiList, TrackingAreaUpdateAccept,
+    TrackingAreaUpdateRequest, TrafficFlowTemplate, UeNetworkCapability, UeSecurityCapability,
 };
 use mme_pcap::{PcapGtpuMode, PcapSessionManager};
 use mme_s1ap::{
     ies::{MAX_BIT_RATE, MAX_EXTENDED_BIT_RATE},
     Cause, CauseMisc, CauseNas, CauseProtocol, CauseRadioNetwork, CnDomain, DownlinkNasTransport,
-    ERabItem, ERabLevelQosParameters, ERabModificationConfirm, ERabModificationIndication,
-    ERabModifyItemBearerModConf, ERabToBeSetupItemCtxtSuReq, ERabToBeSwitchedUlItem, EnbId,
-    ErrorIndication, EutranCgi, GtpTeid, HandoverRestrictionList, InitialContextSetupFailure,
-    InitialContextSetupRequest, InitialContextSetupResponse, InitialUeMessage, NasPdu as S1apNasPdu,
-    NrUeSecurityCapabilities, Paging, PagingDrx, PathSwitchRequest, PathSwitchRequestAcknowledge,
-    PduChoice, ProcedureCode, ProtocolIeId, Reset, ResetAcknowledge, ResetType, S1SetupRequest,
-    S1SetupResponse, S1apIe, S1apPdu, SecurityContext, SecurityKey, ServedGummeiItem,
-    TransportLayerAddress, UeAggregateMaximumBitrate, UeCapabilityInfoIndication,
-    UeContextReleaseCommand, UeContextReleaseComplete, UeContextReleaseRequest,
-    UeIdentityIndexValue, UePagingId, UeS1apIdPair, UeS1apIds, UeSecurityCapabilities,
-    UplinkNasTransport,
+    ERabDataForwardingItem, ERabItem, ERabLevelQosParameters, ERabModificationConfirm,
+    ERabModificationIndication, ERabModifyItemBearerModConf, ERabModifyRequest, ERabModifyResponse,
+    ERabReleaseCommand, ERabReleaseIndication, ERabReleaseResponse, ERabSetupRequest,
+    ERabSetupResponse, ERabToBeModifiedItemBearerModReq, ERabToBeSetupItemBearerSuReq,
+    ERabToBeSetupItemCtxtSuReq, ERabToBeSetupItemHoReq, ERabToBeSwitchedUlItem,
+    EnbConfigurationUpdate, EnbConfigurationUpdateAcknowledge, EnbId, EnbStatusTransfer,
+    ErrorIndication, EutranCgi, GbrQosInfo, GtpTeid, HandoverCancel, HandoverCancelAcknowledge,
+    HandoverCommand, HandoverFailure, HandoverNotify, HandoverPreparationFailure, HandoverRequest,
+    HandoverRequestAcknowledge, HandoverRequired, HandoverRestrictionList,
+    InitialContextSetupFailure, InitialContextSetupRequest, InitialContextSetupResponse,
+    InitialUeMessage, MmeConfigurationUpdate, MmeConfigurationUpdateAcknowledge,
+    MmeConfigurationUpdateFailure, MmeStatusTransfer, NasNonDeliveryIndication,
+    NasPdu as S1apNasPdu, NrUeSecurityCapabilities, OverloadAction, OverloadResponse,
+    OverloadStart, OverloadStop, Paging, PagingDrx, PathSwitchRequest,
+    PathSwitchRequestAcknowledge, PduChoice, ProcedureCode, ProtocolIeId, Reset, ResetAcknowledge,
+    ResetType, S1SetupRequest, S1SetupResponse, S1apIe, S1apPdu, SecondaryRatDataUsageReport,
+    SecurityContext, SecurityKey, ServedGummeiItem, TargetId, TransportLayerAddress,
+    UeAggregateMaximumBitrate, UeCapabilityInfoIndication, UeContextModificationFailure,
+    UeContextModificationRequest, UeContextModificationResponse, UeContextReleaseCommand,
+    UeContextReleaseComplete, UeContextReleaseRequest, UeIdentityIndexValue, UePagingId,
+    UeS1apIdPair, UeS1apIds, UeSecurityCapabilities, UplinkNasTransport,
 };
 use mme_transport::{SctpAssociation, SctpListener, SctpMessage};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -52,7 +63,7 @@ use tracing::{debug, info, trace, warn};
 
 use crate::context::{
     BearerContext, EmmState, EnbHandle, EnbState, EnbSummary, OutboundSctpCmd, PendingAuth,
-    UeContext, UeSummary,
+    PendingHandover, UeContext, UeSummary,
 };
 use crate::error::CoreError;
 use crate::events::{current_timestamp_ns, SignalingEvent};
@@ -530,6 +541,570 @@ impl MmeEngine {
         Ok(())
     }
 
+    /// Initiates Dedicated EPS Bearer setup (`E-RABSetupRequest`, ProcedureCode 5) for `imsi`.
+    ///
+    /// Allocates the next free `Ebi` (`6..=15`) and local S1-U UL TEID, registers a GTP-U
+    /// tunnel entry, builds an encrypted `ActivateDedicatedEpsBearerContextRequest`, and
+    /// transmits `E-RABSetupRequest` toward the UE's serving eNB.
+    pub async fn trigger_dedicated_bearer_setup(
+        &self,
+        imsi: &Imsi,
+        qci: Qci,
+        gbr_dl: Option<u64>,
+        gbr_ul: Option<u64>,
+        mbr_dl: Option<u64>,
+        mbr_ul: Option<u64>,
+    ) -> Result<Ebi, CoreError> {
+        let mme_id = self
+            .ue_by_imsi
+            .get(imsi)
+            .map(|r| *r.value())
+            .ok_or_else(|| CoreError::UeNotFound {
+                identifier: imsi.to_string(),
+            })?;
+
+        let cfg = self.config();
+
+        // Prepare bearer, GTP-U tunnel, and protected ESM NAS under DashMap lock, then release guard.
+        let (enb_id, enb_ue_id, stream_id, ebi, ul_teid, plain_nas, wire_nas, pcap_comment) = {
+            let mut ue = self
+                .ues
+                .get_mut(&mme_id)
+                .ok_or_else(|| CoreError::UeNotFound {
+                    identifier: imsi.to_string(),
+                })?;
+
+            if ue.emm_state != EmmState::RegisteredConnected {
+                return Err(CoreError::InvalidState {
+                    context: "trigger_dedicated_bearer_setup".to_string(),
+                    reason: format!("UE {imsi} is in {:?}, expected RegisteredConnected", ue.emm_state),
+                });
+            }
+
+            let ue_ip = ue.ue_ip.ok_or_else(|| CoreError::InvalidState {
+                context: "trigger_dedicated_bearer_setup".to_string(),
+                reason: format!("UE {imsi} has no allocated UE IP address"),
+            })?;
+
+            let mut free_ebi = None;
+            for candidate in 6..=15u8 {
+                if !ue.bearers.iter().any(|b| b.ebi.value() == candidate) {
+                    free_ebi = Ebi::new(candidate).ok();
+                    break;
+                }
+            }
+            let ebi = free_ebi.ok_or_else(|| CoreError::InvalidState {
+                context: "trigger_dedicated_bearer_setup".to_string(),
+                reason: format!("UE {imsi} has no free EPS bearer identities (6..=15 exhausted)"),
+            })?;
+
+            let default_dl_addr = ue
+                .bearers
+                .iter()
+                .find(|b| b.ebi == Ebi::DEFAULT)
+                .and_then(|b| b.dl_addr)
+                .or_else(|| {
+                    self.enbs
+                        .get(&ue.enb_id)
+                        .map(|h| SocketAddr::new(h.peer_addr.ip(), GTPU_PORT))
+                })
+                .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), GTPU_PORT));
+
+            let ul_teid = self.gtpu.tunnels().allocate_teid();
+            let tunnel_entry = TunnelEntry::new(
+                ul_teid,
+                default_dl_addr,
+                Teid::ZERO,
+                IpAddr::V4(ue_ip),
+                imsi.clone(),
+                ebi,
+                qci,
+                UserPlaneMode::BuiltinGenerator,
+            );
+            self.gtpu.tunnels().create_tunnel(tunnel_entry)?;
+
+            // Minimal valid TFT: Create New TFT (opcode=1, num_filters=1), PF id=1 dir=bi(3), eval=1, len=2, proto=UDP(17)
+            let tft = match TrafficFlowTemplate::new(vec![0x21, 0x31, 0x01, 0x02, 0x30, 0x11]) {
+                Ok(t) => t,
+                Err(err) => {
+                    let _ = self.gtpu.tunnels().remove_tunnel(ul_teid);
+                    return Err(CoreError::Nas(err));
+                }
+            };
+            let eps_qos = build_nas_eps_qos(qci, gbr_dl, gbr_ul, mbr_dl, mbr_ul);
+            let act_ded = EsmMessage::ActivateDedicatedEpsBearerContextRequest(
+                ActivateDedicatedEpsBearerContextRequest {
+                    ebi: ebi.value(),
+                    pti: 0,
+                    linked_ebi: Ebi::DEFAULT.value(),
+                    eps_qos,
+                    tft,
+                    transaction_identifier: None,
+                    negotiated_qos: None,
+                    negotiated_llc_sapi: None,
+                    radio_priority: None,
+                    packet_flow_id: None,
+                    pco: None,
+                    epco: None,
+                },
+            );
+            let plain_nas = match act_ded.encode() {
+                Ok(b) => b,
+                Err(err) => {
+                    let _ = self.gtpu.tunnels().remove_tunnel(ul_teid);
+                    return Err(CoreError::Nas(err));
+                }
+            };
+
+            let (wire_nas, pcap_comment) = match self.protect_dl_nas_for_ue(
+                &mut ue,
+                SecurityHeaderType::IntegrityProtectedAndCiphered,
+                &plain_nas,
+                ProcedureCode::ERabSetup.as_u8(),
+                esm_msg_type::ACTIVATE_DEDICATED_EPS_BEARER_CONTEXT_REQUEST,
+                "ActivateDedicatedEpsBearerContextRequest",
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = self.gtpu.tunnels().remove_tunnel(ul_teid);
+                    return Err(err);
+                }
+            };
+
+            ue.bearers.push(BearerContext {
+                ebi,
+                qci,
+                ul_teid,
+                dl_addr: None,
+                dl_teid: None,
+                is_endc_sgnb: false,
+                gbr_dl,
+                gbr_ul,
+                mbr_dl,
+                mbr_ul,
+            });
+
+            (
+                ue.enb_id.clone(),
+                ue.enb_ue_s1ap_id,
+                ue.stream_id,
+                ebi,
+                ul_teid,
+                plain_nas,
+                wire_nas,
+                pcap_comment,
+            )
+        };
+
+        let tx = match self.resolve_operational_enb_tx(&enb_id) {
+            Ok(tx) => tx,
+            Err(err) => {
+                self.remove_single_bearer(mme_id, ebi.value());
+                return Err(err);
+            }
+        };
+
+        let gtpu_ip = self.resolve_gtpu_advertise_ip_for_enb(&enb_id, &cfg);
+        let qos = build_erab_qos_from_params(qci, gbr_dl, gbr_ul, mbr_dl, mbr_ul);
+        let req = ERabSetupRequest {
+            mme_ue_s1ap_id: mme_id.value(),
+            enb_ue_s1ap_id: enb_ue_id.value(),
+            ue_ambr: None,
+            e_rabs_to_be_setup: vec![ERabToBeSetupItemBearerSuReq {
+                e_rab_id: ebi.value(),
+                qos,
+                transport_layer_address: transport_addr_from_ip(gtpu_ip),
+                gtp_teid: GtpTeid(ul_teid.value()),
+                nas_pdu: S1apNasPdu::new(wire_nas),
+            }],
+        };
+
+        if tx
+            .send(OutboundSctpCmd::SendPdu {
+                stream_id,
+                pdu: req.to_pdu(),
+                imsi: Some(imsi.to_string()),
+                nas_msg_type: Some(esm_msg_type::ACTIVATE_DEDICATED_EPS_BEARER_CONTEXT_REQUEST),
+                nas_msg_name: Some("ActivateDedicatedEpsBearerContextRequest".to_string()),
+                plain_nas_for_pcap: Some((plain_nas.to_vec(), pcap_comment)),
+                summary: Some(format!(
+                    "E-RABSetupRequest (EBI={}, QCI={}, ul_teid={ul_teid}) IMSI={imsi}",
+                    ebi.value(),
+                    qci.value()
+                )),
+            })
+            .await
+            .is_err()
+        {
+            self.remove_single_bearer(mme_id, ebi.value());
+            return Err(CoreError::ChannelClosed { target: enb_id });
+        }
+
+        Ok(ebi)
+    }
+
+    /// Initiates EPS Bearer QoS modification (`E-RABModifyRequest`, ProcedureCode 6) for `imsi`/`ebi`.
+    pub async fn trigger_bearer_modify(
+        &self,
+        imsi: &Imsi,
+        ebi: Ebi,
+        qci: Qci,
+        gbr_dl: Option<u64>,
+        gbr_ul: Option<u64>,
+    ) -> Result<(), CoreError> {
+        let mme_id = self
+            .ue_by_imsi
+            .get(imsi)
+            .map(|r| *r.value())
+            .ok_or_else(|| CoreError::UeNotFound {
+                identifier: imsi.to_string(),
+            })?;
+
+        let (enb_id, enb_ue_id, stream_id, qos, plain_nas, wire_nas, pcap_comment) = {
+            let mut ue = self
+                .ues
+                .get_mut(&mme_id)
+                .ok_or_else(|| CoreError::UeNotFound {
+                    identifier: imsi.to_string(),
+                })?;
+
+            let (mbr_dl, mbr_ul) = {
+                let bearer = ue
+                    .bearers
+                    .iter_mut()
+                    .find(|b| b.ebi == ebi)
+                    .ok_or_else(|| CoreError::InvalidState {
+                        context: "trigger_bearer_modify".to_string(),
+                        reason: format!("bearer EBI {} not found on UE {imsi}", ebi.value()),
+                    })?;
+                bearer.qci = qci;
+                bearer.gbr_dl = gbr_dl;
+                bearer.gbr_ul = gbr_ul;
+                if let Some(dl) = gbr_dl {
+                    bearer.mbr_dl = Some(bearer.mbr_dl.map_or(dl, |m| m.max(dl)));
+                }
+                if let Some(ul) = gbr_ul {
+                    bearer.mbr_ul = Some(bearer.mbr_ul.map_or(ul, |m| m.max(ul)));
+                }
+                (bearer.mbr_dl, bearer.mbr_ul)
+            };
+
+            let nas_qos = build_nas_eps_qos(qci, gbr_dl, gbr_ul, mbr_dl, mbr_ul);
+            let nas_qos_bytes = nas_qos.to_bytes();
+            // TS 24.301 §8.3.18 Modify EPS Bearer Context Request (0xc9) + New EPS QoS TLV (IEI 0x5b)
+            let mut plain_nas = Vec::with_capacity(5 + nas_qos_bytes.len());
+            plain_nas.push((ebi.value() << 4) | 0x02);
+            plain_nas.push(0x00); // PTI = 0 (network-initiated)
+            plain_nas.push(0xc9); // MODIFY EPS BEARER CONTEXT REQUEST
+            plain_nas.push(0x5b); // IEI = New EPS QoS
+            plain_nas.push(nas_qos_bytes.len() as u8);
+            plain_nas.extend_from_slice(&nas_qos_bytes);
+
+            let (wire_nas, pcap_comment) = self.protect_dl_nas_for_ue(
+                &mut ue,
+                SecurityHeaderType::IntegrityProtectedAndCiphered,
+                &plain_nas,
+                ProcedureCode::ERabModify.as_u8(),
+                0xc9,
+                "ModifyEpsBearerContextRequest",
+            )?;
+
+            let qos = build_erab_qos_from_params(qci, gbr_dl, gbr_ul, mbr_dl, mbr_ul);
+            (
+                ue.enb_id.clone(),
+                ue.enb_ue_s1ap_id,
+                ue.stream_id,
+                qos,
+                plain_nas,
+                wire_nas,
+                pcap_comment,
+            )
+        };
+
+        let tx = self.resolve_operational_enb_tx(&enb_id)?;
+        let req = ERabModifyRequest {
+            mme_ue_s1ap_id: mme_id.value(),
+            enb_ue_s1ap_id: enb_ue_id.value(),
+            ue_ambr: None,
+            e_rabs_to_be_modified: vec![ERabToBeModifiedItemBearerModReq {
+                e_rab_id: ebi.value(),
+                qos,
+                nas_pdu: S1apNasPdu::new(wire_nas),
+            }],
+        };
+
+        tx.send(OutboundSctpCmd::SendPdu {
+            stream_id,
+            pdu: req.to_pdu(),
+            imsi: Some(imsi.to_string()),
+            nas_msg_type: Some(0xc9),
+            nas_msg_name: Some("ModifyEpsBearerContextRequest".to_string()),
+            plain_nas_for_pcap: Some((plain_nas, pcap_comment)),
+            summary: Some(format!(
+                "E-RABModifyRequest (EBI={}, QCI={}) IMSI={imsi}",
+                ebi.value(),
+                qci.value()
+            )),
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed { target: enb_id })?;
+
+        Ok(())
+    }
+
+    /// Initiates EPS Bearer release (`E-RABReleaseCommand`, ProcedureCode 7) with a protected
+    /// `DeactivateEpsBearerContextRequest` NAS PDU.
+    pub async fn trigger_bearer_release(
+        &self,
+        imsi: &Imsi,
+        ebi: Ebi,
+        cause: Cause,
+    ) -> Result<(), CoreError> {
+        let mme_id = self
+            .ue_by_imsi
+            .get(imsi)
+            .map(|r| *r.value())
+            .ok_or_else(|| CoreError::UeNotFound {
+                identifier: imsi.to_string(),
+            })?;
+
+        let (enb_id, enb_ue_id, stream_id, plain_nas, wire_nas, pcap_comment) = {
+            let mut ue = self
+                .ues
+                .get_mut(&mme_id)
+                .ok_or_else(|| CoreError::UeNotFound {
+                    identifier: imsi.to_string(),
+                })?;
+
+            if !ue.bearers.iter().any(|b| b.ebi == ebi) {
+                return Err(CoreError::InvalidState {
+                    context: "trigger_bearer_release".to_string(),
+                    reason: format!("bearer EBI {} not found on UE {imsi}", ebi.value()),
+                });
+            }
+
+            let deact = EsmMessage::DeactivateEpsBearerContextRequest(
+                DeactivateEpsBearerContextRequest {
+                    ebi: ebi.value(),
+                    pti: 0,
+                    esm_cause: EsmCause::REGULAR_DEACTIVATION,
+                    pco: None,
+                    back_off_timer: None,
+                    epco: None,
+                },
+            );
+            let plain_nas = deact.encode()?;
+            let (wire_nas, pcap_comment) = self.protect_dl_nas_for_ue(
+                &mut ue,
+                SecurityHeaderType::IntegrityProtectedAndCiphered,
+                &plain_nas,
+                ProcedureCode::ERabRelease.as_u8(),
+                esm_msg_type::DEACTIVATE_EPS_BEARER_CONTEXT_REQUEST,
+                "DeactivateEpsBearerContextRequest",
+            )?;
+
+            (
+                ue.enb_id.clone(),
+                ue.enb_ue_s1ap_id,
+                ue.stream_id,
+                plain_nas,
+                wire_nas,
+                pcap_comment,
+            )
+        };
+
+        let tx = self.resolve_operational_enb_tx(&enb_id)?;
+        let cmd = ERabReleaseCommand {
+            mme_ue_s1ap_id: mme_id.value(),
+            enb_ue_s1ap_id: enb_ue_id.value(),
+            ue_ambr: None,
+            e_rabs_to_be_released: vec![ERabItem {
+                e_rab_id: ebi.value(),
+                cause,
+            }],
+            nas_pdu: Some(S1apNasPdu::new(wire_nas)),
+        };
+
+        tx.send(OutboundSctpCmd::SendPdu {
+            stream_id,
+            pdu: cmd.to_pdu(),
+            imsi: Some(imsi.to_string()),
+            nas_msg_type: Some(esm_msg_type::DEACTIVATE_EPS_BEARER_CONTEXT_REQUEST),
+            nas_msg_name: Some("DeactivateEpsBearerContextRequest".to_string()),
+            plain_nas_for_pcap: Some((plain_nas.to_vec(), pcap_comment)),
+            summary: Some(format!(
+                "E-RABReleaseCommand (EBI={}, cause={:?}) IMSI={imsi}",
+                ebi.value(),
+                cause
+            )),
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed { target: enb_id })?;
+
+        Ok(())
+    }
+
+    /// Initiates `UEContextModificationRequest` (ProcedureCode 21) to update UE-AMBR and/or `K_eNB`.
+    pub async fn trigger_ue_context_modification(
+        &self,
+        imsi: &Imsi,
+        ue_ambr: Option<UeAggregateMaximumBitrate>,
+        security_key: Option<[u8; 32]>,
+    ) -> Result<(), CoreError> {
+        let mme_id = self
+            .ue_by_imsi
+            .get(imsi)
+            .map(|r| *r.value())
+            .ok_or_else(|| CoreError::UeNotFound {
+                identifier: imsi.to_string(),
+            })?;
+
+        let (enb_id, enb_ue_id, stream_id) = {
+            let mut ue = self
+                .ues
+                .get_mut(&mme_id)
+                .ok_or_else(|| CoreError::UeNotFound {
+                    identifier: imsi.to_string(),
+                })?;
+            if let Some(key) = security_key {
+                ue.kenb = Some(key);
+            }
+            (ue.enb_id.clone(), ue.enb_ue_s1ap_id, ue.stream_id)
+        };
+
+        let tx = self.resolve_operational_enb_tx(&enb_id)?;
+        let req = UeContextModificationRequest {
+            mme_ue_s1ap_id: mme_id.value(),
+            enb_ue_s1ap_id: enb_ue_id.value(),
+            security_key: security_key.map(SecurityKey),
+            subscriber_profile_id_for_rfp: None,
+            ue_ambr,
+            ue_security_capabilities: None,
+            nr_ue_security_capabilities: None,
+        };
+
+        tx.send(OutboundSctpCmd::SendPdu {
+            stream_id,
+            pdu: req.to_pdu(),
+            imsi: Some(imsi.to_string()),
+            nas_msg_type: None,
+            nas_msg_name: None,
+            plain_nas_for_pcap: None,
+            summary: Some(format!("UEContextModificationRequest for IMSI={imsi}")),
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed { target: enb_id })?;
+
+        Ok(())
+    }
+
+    /// Initiates `MMEConfigurationUpdate` (ProcedureCode 30) toward `enb_id` with current MME settings.
+    pub async fn trigger_mme_configuration_update(&self, enb_id: &str) -> Result<(), CoreError> {
+        let tx = self.resolve_operational_enb_tx(enb_id)?;
+        let cfg = self.config();
+        let update = MmeConfigurationUpdate {
+            mme_name: Some(cfg.mme.name.clone()),
+            served_gummeis: Some(vec![ServedGummeiItem {
+                served_plmns: vec![cfg.mme.plmn],
+                served_group_ids: vec![cfg.mme.mmegi],
+                served_mmecs: vec![cfg.mme.mmec],
+            }]),
+            relative_mme_capacity: Some(cfg.mme.relative_capacity),
+        };
+
+        tx.send(OutboundSctpCmd::SendPdu {
+            stream_id: 0,
+            pdu: update.to_pdu(),
+            imsi: None,
+            nas_msg_type: None,
+            nas_msg_name: None,
+            plain_nas_for_pcap: None,
+            summary: Some(format!("MMEConfigurationUpdate to eNB={enb_id}")),
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed {
+            target: enb_id.to_string(),
+        })?;
+
+        Ok(())
+    }
+
+    /// Initiates `OverloadStart` (ProcedureCode 34) toward `enb_id`.
+    pub async fn trigger_overload_start(
+        &self,
+        enb_id: &str,
+        action: OverloadAction,
+    ) -> Result<(), CoreError> {
+        let tx = self.resolve_operational_enb_tx(enb_id)?;
+        let pdu = OverloadStart {
+            overload_response: OverloadResponse::OverloadAction(action),
+        }
+        .to_pdu();
+
+        tx.send(OutboundSctpCmd::SendPdu {
+            stream_id: 0,
+            pdu,
+            imsi: None,
+            nas_msg_type: None,
+            nas_msg_name: None,
+            plain_nas_for_pcap: None,
+            summary: Some(format!("OverloadStart ({action:?}) to eNB={enb_id}")),
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed {
+            target: enb_id.to_string(),
+        })?;
+
+        Ok(())
+    }
+
+    /// Initiates `OverloadStop` (ProcedureCode 35) toward `enb_id`.
+    pub async fn trigger_overload_stop(&self, enb_id: &str) -> Result<(), CoreError> {
+        let tx = self.resolve_operational_enb_tx(enb_id)?;
+        tx.send(OutboundSctpCmd::SendPdu {
+            stream_id: 0,
+            pdu: OverloadStop.to_pdu(),
+            imsi: None,
+            nas_msg_type: None,
+            nas_msg_name: None,
+            plain_nas_for_pcap: None,
+            summary: Some(format!("OverloadStop to eNB={enb_id}")),
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed {
+            target: enb_id.to_string(),
+        })?;
+
+        Ok(())
+    }
+
+    /// Cleanly closes (`abort = false` -> SCTP `SHUTDOWN`) or forcefully aborts
+    /// (`abort = true` -> SCTP `ABORT`) the SCTP association for `enb_id`.
+    pub async fn disconnect_enb(&self, enb_id: &str, abort: bool) -> Result<(), CoreError> {
+        let tx = {
+            let handle = self.enbs.get(enb_id).ok_or_else(|| CoreError::EnbNotFound {
+                enb_id: enb_id.to_string(),
+            })?;
+            if handle.state == EnbState::Disconnected {
+                return Err(CoreError::EnbDisconnected {
+                    enb_id: enb_id.to_string(),
+                });
+            }
+            handle.outbound_tx.clone()
+        };
+
+        let cmd = if abort {
+            OutboundSctpCmd::Abort(None)
+        } else {
+            OutboundSctpCmd::Shutdown
+        };
+        tx.send(cmd).await.map_err(|_| CoreError::ChannelClosed {
+            target: enb_id.to_string(),
+        })?;
+
+        Ok(())
+    }
+
     // ========================================================================
     // Per-eNB Association Task Loop
     // ========================================================================
@@ -592,7 +1167,11 @@ impl MmeEngine {
                         break;
                     };
                     match cmd {
-                        OutboundSctpCmd::Abort { cause } => {
+                        OutboundSctpCmd::Shutdown => {
+                            let _ = assoc.shutdown().await;
+                            break;
+                        }
+                        OutboundSctpCmd::Abort(cause) => {
                             let _ = assoc.abort(cause).await;
                             break;
                         }
@@ -1196,6 +1775,75 @@ impl MmeEngine {
                 }
                 LoopAction::Continue
             }
+            // Dedicated Bearer Management (Procs 5, 6, 7, 8)
+            (PduChoice::SuccessfulOutcome, Some(ProcedureCode::ERabSetup)) => {
+                self.handle_erab_setup_response(current_enb_id, pdu);
+                LoopAction::Continue
+            }
+            (PduChoice::SuccessfulOutcome, Some(ProcedureCode::ERabModify)) => {
+                self.handle_erab_modify_response(current_enb_id, pdu);
+                LoopAction::Continue
+            }
+            (PduChoice::SuccessfulOutcome, Some(ProcedureCode::ERabRelease)) => {
+                self.handle_erab_release_response(current_enb_id, pdu);
+                LoopAction::Continue
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::ERabReleaseIndication)) => {
+                self.handle_erab_release_indication(current_enb_id, pdu);
+                LoopAction::Continue
+            }
+            // Dual-eNB S1 Handover Suite (Procs 0, 1, 2, 4, 24, 25)
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::HandoverPreparation)) => {
+                self.handle_handover_required(assoc, current_enb_id, stream_id, pdu)
+                    .await
+            }
+            (PduChoice::SuccessfulOutcome, Some(ProcedureCode::HandoverResourceAllocation)) => {
+                self.handle_handover_request_acknowledge(current_enb_id, stream_id, pdu)
+                    .await
+            }
+            (PduChoice::UnsuccessfulOutcome, Some(ProcedureCode::HandoverResourceAllocation)) => {
+                self.handle_handover_failure(current_enb_id, pdu).await
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::EnbStatusTransfer)) => {
+                self.handle_enb_status_transfer(current_enb_id, pdu).await
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::HandoverNotification)) => {
+                self.handle_handover_notify(current_enb_id, stream_id, pdu)
+                    .await
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::HandoverCancel)) => {
+                self.handle_handover_cancel(assoc, current_enb_id, stream_id, pdu)
+                    .await
+            }
+            // Context Mod, Config Update, NAS Non-Delivery, Secondary RAT Usage (Procs 16, 21, 29, 30, 62)
+            (PduChoice::SuccessfulOutcome, Some(ProcedureCode::UeContextModification)) => {
+                self.handle_ue_context_modification_response(current_enb_id, pdu);
+                LoopAction::Continue
+            }
+            (PduChoice::UnsuccessfulOutcome, Some(ProcedureCode::UeContextModification)) => {
+                self.handle_ue_context_modification_failure(current_enb_id, pdu);
+                LoopAction::Continue
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::EnbConfigurationUpdate)) => {
+                self.handle_enb_configuration_update(assoc, current_enb_id, pdu)
+                    .await
+            }
+            (PduChoice::SuccessfulOutcome, Some(ProcedureCode::MmeConfigurationUpdate)) => {
+                self.handle_mme_configuration_update_acknowledge(current_enb_id, pdu);
+                LoopAction::Continue
+            }
+            (PduChoice::UnsuccessfulOutcome, Some(ProcedureCode::MmeConfigurationUpdate)) => {
+                self.handle_mme_configuration_update_failure(current_enb_id, pdu);
+                LoopAction::Continue
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::NasNonDeliveryIndication)) => {
+                self.handle_nas_non_delivery_indication(current_enb_id, pdu);
+                LoopAction::Continue
+            }
+            (PduChoice::InitiatingMessage, Some(ProcedureCode::SecondaryRatDataUsageReport)) => {
+                self.handle_secondary_rat_data_usage_report(current_enb_id, pdu);
+                LoopAction::Continue
+            }
             _ => {
                 debug!(
                     enb_id = %current_enb_id,
@@ -1592,6 +2240,9 @@ impl MmeEngine {
                 attach_type: attach_req.attach_type,
                 resync_attempts: 0,
             }),
+            pending_handover: None,
+            secondary_rat_usage_ul: 0,
+            secondary_rat_usage_dl: 0,
             detach_pending_release: false,
         };
 
@@ -1775,13 +2426,7 @@ impl MmeEngine {
             .iter()
             .map(|b| ERabToBeSetupItemCtxtSuReq {
                 e_rab_id: b.ebi.value(),
-                qos: ERabLevelQosParameters {
-                    qci: b.qci.value(),
-                    arp_priority: 1,
-                    pre_emption_capability: false,
-                    pre_emption_vulnerability: true,
-                    gbr_qos: None,
-                },
+                qos: build_erab_qos(b),
                 transport_layer_address: transport_addr_from_ip(gtpu_ip),
                 gtp_teid: GtpTeid(b.ul_teid.value()),
                 nas_pdu: None,
@@ -2078,13 +2723,7 @@ impl MmeEngine {
                 .enumerate()
                 .map(|(idx, b)| ERabToBeSetupItemCtxtSuReq {
                     e_rab_id: b.ebi.value(),
-                    qos: ERabLevelQosParameters {
-                        qci: b.qci.value(),
-                        arp_priority: 1,
-                        pre_emption_capability: false,
-                        pre_emption_vulnerability: true,
-                        gbr_qos: None,
-                    },
+                    qos: build_erab_qos(b),
                     transport_layer_address: transport_addr_from_ip(gtpu_ip),
                     gtp_teid: GtpTeid(b.ul_teid.value()),
                     nas_pdu: (idx == 0).then(|| protected_accept.clone()),
@@ -2470,6 +3109,19 @@ impl MmeEngine {
                 }
                 LoopAction::Continue
             }
+            PlainNasMessage::Esm(EsmMessage::ActivateDedicatedEpsBearerContextAccept(acc)) => {
+                info!(enb_id, %imsi, ebi = acc.ebi, "received ActivateDedicatedEpsBearerContextAccept");
+                LoopAction::Continue
+            }
+            PlainNasMessage::Esm(EsmMessage::ActivateDedicatedEpsBearerContextReject(rej)) => {
+                warn!(enb_id, %imsi, ebi = rej.ebi, cause = %rej.esm_cause, "UE rejected dedicated bearer activation");
+                self.remove_single_bearer(mme_ue_id, rej.ebi);
+                LoopAction::Continue
+            }
+            PlainNasMessage::Esm(EsmMessage::DeactivateEpsBearerContextAccept(acc)) => {
+                info!(enb_id, %imsi, ebi = acc.ebi, "received DeactivateEpsBearerContextAccept");
+                LoopAction::Continue
+            }
             other => {
                 trace!(enb_id, %imsi, ?other, "ignoring unhandled UL NAS message");
                 LoopAction::Continue
@@ -2829,6 +3481,10 @@ impl MmeEngine {
                 dl_addr: None,
                 dl_teid: None,
                 is_endc_sgnb: false,
+                gbr_dl: None,
+                gbr_ul: None,
+                mbr_dl: None,
+                mbr_ul: None,
             });
 
             let pending = ue.pending_auth.take();
@@ -3290,10 +3946,21 @@ impl MmeEngine {
 
         let mme_ue_id = MmeUeS1apId(comp.mme_ue_s1ap_id);
         if let Ok(enb_ue_id) = EnbUeS1apId::new(comp.enb_ue_s1ap_id) {
-            self.ue_by_enb_pair.remove(&(enb_id.to_string(), enb_ue_id));
+            self.ue_by_enb_pair
+                .remove_if(&(enb_id.to_string(), enb_ue_id), |_, v| *v == mme_ue_id);
         }
 
         if let Some(mut ue) = self.ues.get_mut(&mme_ue_id) {
+            // Ignore release-complete from a stale source/target eNB (e.g., post-S1-HO or post-HandoverCancel).
+            if ue.enb_id != enb_id || ue.enb_ue_s1ap_id.value() != comp.enb_ue_s1ap_id {
+                debug!(
+                    enb_id,
+                    imsi = %ue.imsi,
+                    active_enb = %ue.enb_id,
+                    "ignoring UEContextReleaseComplete from non-serving eNB"
+                );
+                return;
+            }
             if ue.emm_state != EmmState::Deregistered && !ue.detach_pending_release {
                 ue.emm_state = EmmState::RegisteredIdle;
                 info!(enb_id, imsi = %ue.imsi, "UEContextReleaseComplete -> EMM-Registered-Idle");
@@ -3613,6 +4280,1134 @@ impl MmeEngine {
     }
 
     // ========================================================================
+    // Procedure 10: Dedicated Bearer Management (Procs 5, 6, 7, 8)
+    // ========================================================================
+
+    fn handle_erab_setup_response(&self, enb_id: &str, pdu: S1apPdu) {
+        let resp = match ERabSetupResponse::from_pdu(&pdu) {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(enb_id, error = %err, "malformed E-RABSetupResponse");
+                return;
+            }
+        };
+
+        let mme_ue_id = MmeUeS1apId(resp.mme_ue_s1ap_id);
+        let Some(mut ue_guard) = self.ues.get_mut(&mme_ue_id) else {
+            warn!(enb_id, %mme_ue_id, "E-RABSetupResponse for unknown UE");
+            return;
+        };
+        let ue = &mut *ue_guard;
+
+        if let Some(setup_list) = &resp.e_rabs_setup {
+            for item in setup_list {
+                let Some(dl_ip) = ip_from_transport_addr(&item.transport_layer_address) else {
+                    warn!(enb_id, e_rab_id = item.e_rab_id, "invalid DL TransportLayerAddress in E-RABSetupResponse");
+                    continue;
+                };
+                let dl_addr = SocketAddr::new(dl_ip, GTPU_PORT);
+                let dl_teid = Teid(item.gtp_teid.value());
+
+                if let Some(bearer) = ue
+                    .bearers
+                    .iter_mut()
+                    .find(|b| b.ebi.value() == item.e_rab_id)
+                {
+                    if let Err(err) =
+                        self.gtpu
+                            .tunnels()
+                            .modify_dl_endpoint(bearer.ul_teid, dl_addr, dl_teid)
+                    {
+                        warn!(
+                            enb_id,
+                            imsi = %ue.imsi,
+                            e_rab_id = item.e_rab_id,
+                            ul_teid = %bearer.ul_teid,
+                            error = %err,
+                            "failed to bind MeNB DL endpoint for dedicated E-RAB"
+                        );
+                    } else {
+                        bearer.dl_addr = Some(dl_addr);
+                        bearer.dl_teid = Some(dl_teid);
+                        bearer.is_endc_sgnb = false;
+                        info!(
+                            enb_id,
+                            imsi = %ue.imsi,
+                            e_rab_id = item.e_rab_id,
+                            ul_teid = %bearer.ul_teid,
+                            %dl_addr,
+                            %dl_teid,
+                            "bound MeNB S1-U DL endpoint for dedicated E-RAB"
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(failed_list) = &resp.e_rabs_failed_to_setup {
+            for item in failed_list {
+                if let Some(pos) = ue
+                    .bearers
+                    .iter()
+                    .position(|b| b.ebi.value() == item.e_rab_id)
+                {
+                    let removed = ue.bearers.remove(pos);
+                    let _ = self.gtpu.tunnels().remove_tunnel(removed.ul_teid);
+                    warn!(
+                        enb_id,
+                        imsi = %ue.imsi,
+                        e_rab_id = item.e_rab_id,
+                        cause = ?item.cause,
+                        "E-RABSetupResponse reported failed bearer -> removed context & tunnel"
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_erab_modify_response(&self, enb_id: &str, pdu: S1apPdu) {
+        let resp = match ERabModifyResponse::from_pdu(&pdu) {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(enb_id, error = %err, "malformed E-RABModifyResponse");
+                return;
+            }
+        };
+
+        let mme_ue_id = MmeUeS1apId(resp.mme_ue_s1ap_id);
+        let imsi = self.ues.get(&mme_ue_id).map(|u| u.imsi.to_string());
+        let mod_cnt = resp.e_rabs_modified.as_ref().map_or(0, Vec::len);
+        let fail_cnt = resp.e_rabs_failed_to_modify.as_ref().map_or(0, Vec::len);
+
+        info!(
+            enb_id,
+            %mme_ue_id,
+            imsi = ?imsi,
+            modified = mod_cnt,
+            failed = fail_cnt,
+            "processed E-RABModifyResponse"
+        );
+    }
+
+    fn handle_erab_release_response(&self, enb_id: &str, pdu: S1apPdu) {
+        let resp = match ERabReleaseResponse::from_pdu(&pdu) {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(enb_id, error = %err, "malformed E-RABReleaseResponse");
+                return;
+            }
+        };
+
+        let mme_ue_id = MmeUeS1apId(resp.mme_ue_s1ap_id);
+        let Some(mut ue_guard) = self.ues.get_mut(&mme_ue_id) else {
+            warn!(enb_id, %mme_ue_id, "E-RABReleaseResponse for unknown UE");
+            return;
+        };
+        let ue = &mut *ue_guard;
+
+        if let Some(released) = &resp.e_rabs_released {
+            for item in released {
+                if let Some(pos) = ue
+                    .bearers
+                    .iter()
+                    .position(|b| b.ebi.value() == item.e_rab_id)
+                {
+                    let removed = ue.bearers.remove(pos);
+                    let _ = self.gtpu.tunnels().remove_tunnel(removed.ul_teid);
+                    info!(
+                        enb_id,
+                        imsi = %ue.imsi,
+                        e_rab_id = item.e_rab_id,
+                        ul_teid = %removed.ul_teid,
+                        "E-RABReleaseResponse removed bearer & GTP-U tunnel"
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_erab_release_indication(&self, enb_id: &str, pdu: S1apPdu) {
+        let ind = match ERabReleaseIndication::from_pdu(&pdu) {
+            Ok(i) => i,
+            Err(err) => {
+                warn!(enb_id, error = %err, "malformed E-RABReleaseIndication");
+                return;
+            }
+        };
+
+        let mme_ue_id = MmeUeS1apId(ind.mme_ue_s1ap_id);
+        let Some(mut ue_guard) = self.ues.get_mut(&mme_ue_id) else {
+            warn!(enb_id, %mme_ue_id, "E-RABReleaseIndication for unknown UE");
+            return;
+        };
+        let ue = &mut *ue_guard;
+
+        for item in &ind.e_rabs_released {
+            if let Some(pos) = ue
+                .bearers
+                .iter()
+                .position(|b| b.ebi.value() == item.e_rab_id)
+            {
+                let removed = ue.bearers.remove(pos);
+                let _ = self.gtpu.tunnels().remove_tunnel(removed.ul_teid);
+                info!(
+                    enb_id,
+                    imsi = %ue.imsi,
+                    e_rab_id = item.e_rab_id,
+                    ul_teid = %removed.ul_teid,
+                    cause = ?item.cause,
+                    "E-RABReleaseIndication removed eNB-released bearer & GTP-U tunnel"
+                );
+            }
+        }
+    }
+
+    // ========================================================================
+    // Procedure 11: Full Dual-eNB S1 Handover Suite (Procs 0, 1, 2, 4, 24, 25)
+    // ========================================================================
+
+    async fn handle_handover_required(
+        &self,
+        assoc: &dyn SctpAssociation,
+        enb_id: &str,
+        stream_id: u16,
+        pdu: S1apPdu,
+    ) -> LoopAction {
+        let req = match HandoverRequired::from_pdu(&pdu) {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(enb_id, error = %err, "malformed HandoverRequired");
+                return LoopAction::Continue;
+            }
+        };
+
+        let mme_ue_id = MmeUeS1apId(req.mme_ue_s1ap_id);
+        let send_prep_failure = |cause: Cause, imsi: Option<String>| {
+            let fail = HandoverPreparationFailure {
+                mme_ue_s1ap_id: req.mme_ue_s1ap_id,
+                enb_ue_s1ap_id: req.enb_ue_s1ap_id,
+                cause,
+                criticality_diagnostics: None,
+            };
+            (fail.to_pdu(), imsi)
+        };
+
+        // 1. Resolve target eNB from TargetId::TargetEnbId
+        let target_enb = match req.target_id {
+            TargetId::TargetEnbId(target) => self.enbs.iter().find_map(|entry| {
+                let h = entry.value();
+                if h.state == EnbState::Operational
+                    && h.global_enb_id == Some(target.global_enb_id)
+                {
+                    Some((
+                        h.enb_id.clone(),
+                        h.outbound_tx.clone(),
+                        h.outbound_streams.max(1),
+                    ))
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+
+        let Some((target_enb_id, target_tx, target_outbound_streams)) = target_enb else {
+            let imsi = self.ues.get(&mme_ue_id).map(|u| u.imsi.to_string());
+            warn!(enb_id, %mme_ue_id, target = ?req.target_id, "HandoverRequired target eNB not found -> HandoverPreparationFailure(UnknownTargetId)");
+            let (fail_pdu, imsi_opt) =
+                send_prep_failure(Cause::RadioNetwork(CauseRadioNetwork::UnknownTargetId), imsi);
+            return self
+                .send_dl_s1ap(
+                    assoc,
+                    enb_id,
+                    stream_id,
+                    fail_pdu,
+                    imsi_opt,
+                    None,
+                    None,
+                    None,
+                    Some("HandoverPreparationFailure (UnknownTargetId)".to_string()),
+                )
+                .await;
+        };
+
+        let target_stream_id = if target_outbound_streams > 1 { 1 } else { 0 };
+        let source_enb_ue_id = match EnbUeS1apId::new(req.enb_ue_s1ap_id) {
+            Ok(id) => id,
+            Err(_) => {
+                let imsi = self.ues.get(&mme_ue_id).map(|u| u.imsi.to_string());
+                let (fail_pdu, imsi_opt) = send_prep_failure(
+                    Cause::RadioNetwork(CauseRadioNetwork::UnknownEnbUeS1apId),
+                    imsi,
+                );
+                return self
+                    .send_dl_s1ap(
+                        assoc,
+                        enb_id,
+                        stream_id,
+                        fail_pdu,
+                        imsi_opt,
+                        None,
+                        None,
+                        None,
+                        Some("HandoverPreparationFailure (UnknownEnbUeS1apId)".to_string()),
+                    )
+                    .await;
+            }
+        };
+
+        // 2. Derive next NH (NCC + 1), store PendingHandover, and snapshot UE data
+        struct HoReqPlan {
+            imsi: Imsi,
+            bearers: Vec<BearerContext>,
+            ue_sec_caps: Option<UeNetworkCapability>,
+            next_nh: [u8; 32],
+            next_ncc: u8,
+        }
+
+        let plan_res: Result<HoReqPlan, (Cause, Option<String>)> =
+            if let Some(mut ue) = self.ues.get_mut(&mme_ue_id) {
+                let imsi = ue.imsi.clone();
+                if ue.bearers.is_empty() {
+                    Err((
+                        Cause::RadioNetwork(CauseRadioNetwork::Unspecified),
+                        Some(imsi.to_string()),
+                    ))
+                } else if let (Some(kasme), Some(kenb)) = (ue.kasme, ue.kenb) {
+                    let sync_input = ue.nh.unwrap_or(kenb);
+                    let next_nh = derive_nh(&kasme, &sync_input);
+                    let next_ncc = (ue.ncc.wrapping_add(1)) & 0x07;
+
+                    ue.pending_handover = Some(PendingHandover {
+                        source_enb_id: enb_id.to_string(),
+                        source_enb_ue_s1ap_id: source_enb_ue_id,
+                        source_stream_id: stream_id,
+                        target_enb_id: target_enb_id.clone(),
+                        target_enb_ue_s1ap_id: None,
+                        target_stream_id,
+                        admitted_bearers: Vec::new(),
+                        handover_type: req.handover_type,
+                        next_nh,
+                        next_ncc,
+                    });
+
+                    Ok(HoReqPlan {
+                        imsi,
+                        bearers: ue.bearers.clone(),
+                        ue_sec_caps: ue.ue_sec_caps.clone(),
+                        next_nh,
+                        next_ncc,
+                    })
+                } else {
+                    Err((
+                        Cause::RadioNetwork(CauseRadioNetwork::Unspecified),
+                        Some(imsi.to_string()),
+                    ))
+                }
+            } else {
+                Err((
+                    Cause::RadioNetwork(CauseRadioNetwork::UnknownMmeUeS1apId),
+                    None,
+                ))
+            };
+
+        let plan = match plan_res {
+            Ok(p) => p,
+            Err((cause, imsi_opt)) => {
+                let (fail_pdu, imsi) = send_prep_failure(cause, imsi_opt);
+                return self
+                    .send_dl_s1ap(
+                        assoc,
+                        enb_id,
+                        stream_id,
+                        fail_pdu,
+                        imsi,
+                        None,
+                        None,
+                        None,
+                        Some(format!("HandoverPreparationFailure ({cause:?})")),
+                    )
+                    .await;
+            }
+        };
+
+        // 3. Build and send HandoverRequest (Proc 1 Init) to Target eNB
+        let cfg = self.config();
+        let sub = self.hss.get(&plan.imsi);
+        let allow_endc = sub.as_ref().is_none_or(|s| s.allow_endc);
+        let ue_ambr = build_ue_ambr(
+            sub.as_ref().map_or(1_000_000_000, |s| s.ue_ambr_dl),
+            sub.as_ref().map_or(500_000_000, |s| s.ue_ambr_ul),
+        );
+        let gtpu_ip = self.resolve_gtpu_advertise_ip_for_enb(&target_enb_id, &cfg);
+
+        let e_rabs_to_be_setup: Vec<ERabToBeSetupItemHoReq> = plan
+            .bearers
+            .iter()
+            .map(|b| ERabToBeSetupItemHoReq {
+                e_rab_id: b.ebi.value(),
+                transport_layer_address: transport_addr_from_ip(gtpu_ip),
+                gtp_teid: GtpTeid(b.ul_teid.value()),
+                qos: build_erab_qos(b),
+            })
+            .collect();
+
+        let ho_req = HandoverRequest {
+            mme_ue_s1ap_id: mme_ue_id.value(),
+            handover_type: req.handover_type,
+            cause: req.cause,
+            ue_ambr,
+            e_rabs_to_be_setup,
+            source_to_target_transparent_container: req.source_to_target_transparent_container,
+            ue_security_capabilities: s1ap_sec_caps_from_nas(plan.ue_sec_caps.as_ref()),
+            handover_restriction_list: (!allow_endc).then(|| {
+                let mut hrl = HandoverRestrictionList::new(cfg.mme.plmn);
+                hrl.nr_restriction_in_eps_as_secondary_rat = true;
+                hrl
+            }),
+            security_context: SecurityContext {
+                next_hop_chaining_count: plan.next_ncc,
+                next_hop_parameter: plan.next_nh,
+            },
+        };
+
+        info!(
+            source_enb = enb_id,
+            target_enb = %target_enb_id,
+            imsi = %plan.imsi,
+            next_ncc = plan.next_ncc,
+            "S1 Handover: forwarding HandoverRequest to target eNB"
+        );
+
+        if target_tx
+            .send(OutboundSctpCmd::SendPdu {
+                stream_id: target_stream_id,
+                pdu: ho_req.to_pdu(),
+                imsi: Some(plan.imsi.to_string()),
+                nas_msg_type: None,
+                nas_msg_name: None,
+                plain_nas_for_pcap: None,
+                summary: Some(format!(
+                    "HandoverRequest (source={enb_id} -> target={target_enb_id}, NCC={}) IMSI={}",
+                    plan.next_ncc, plan.imsi
+                )),
+            })
+            .await
+            .is_err()
+        {
+            if let Some(mut ue) = self.ues.get_mut(&mme_ue_id) {
+                ue.pending_handover = None;
+            }
+            let (fail_pdu, imsi_opt) = send_prep_failure(
+                Cause::RadioNetwork(CauseRadioNetwork::HoFailureInTargetEpcEnbOrTargetSystem),
+                Some(plan.imsi.to_string()),
+            );
+            return self
+                .send_dl_s1ap(
+                    assoc,
+                    enb_id,
+                    stream_id,
+                    fail_pdu,
+                    imsi_opt,
+                    None,
+                    None,
+                    None,
+                    Some("HandoverPreparationFailure (target channel closed)".to_string()),
+                )
+                .await;
+        }
+
+        LoopAction::Continue
+    }
+
+    async fn handle_handover_request_acknowledge(
+        &self,
+        enb_id: &str,
+        stream_id: u16,
+        pdu: S1apPdu,
+    ) -> LoopAction {
+        let ack = match HandoverRequestAcknowledge::from_pdu(&pdu) {
+            Ok(a) => a,
+            Err(err) => {
+                warn!(enb_id, error = %err, "malformed HandoverRequestAcknowledge");
+                return LoopAction::Continue;
+            }
+        };
+
+        let mme_ue_id = MmeUeS1apId(ack.mme_ue_s1ap_id);
+        let Ok(target_enb_ue_id) = EnbUeS1apId::new(ack.enb_ue_s1ap_id) else {
+            warn!(enb_id, %mme_ue_id, "invalid target eNB-UE-S1AP-ID in HandoverRequestAcknowledge");
+            return LoopAction::Continue;
+        };
+
+        let ho_cmd_plan = {
+            let Some(mut ue) = self.ues.get_mut(&mme_ue_id) else {
+                warn!(enb_id, %mme_ue_id, "HandoverRequestAcknowledge for unknown UE");
+                return LoopAction::Continue;
+            };
+            let imsi = ue.imsi.clone();
+            let Some(ho) = ue.pending_handover.as_mut() else {
+                warn!(enb_id, %imsi, "HandoverRequestAcknowledge without pending handover");
+                return LoopAction::Continue;
+            };
+
+            ho.target_enb_ue_s1ap_id = Some(target_enb_ue_id);
+            ho.target_stream_id = stream_id;
+            ho.admitted_bearers.clear();
+
+            let mut fwd_items = Vec::new();
+            for item in &ack.e_rabs_admitted {
+                if let (Ok(ebi), Some(ip)) = (
+                    Ebi::new(item.e_rab_id),
+                    ip_from_transport_addr(&item.transport_layer_address),
+                ) {
+                    ho.admitted_bearers.push((
+                        ebi,
+                        SocketAddr::new(ip, GTPU_PORT),
+                        Teid(item.gtp_teid.value()),
+                    ));
+                }
+                if item.dl_transport_layer_address.is_some()
+                    || item.ul_transport_layer_address.is_some()
+                {
+                    fwd_items.push(ERabDataForwardingItem {
+                        e_rab_id: item.e_rab_id,
+                        dl_transport_layer_address: item.dl_transport_layer_address.clone(),
+                        dl_gtp_teid: item.dl_gtp_teid,
+                        ul_transport_layer_address: item.ul_transport_layer_address.clone(),
+                        ul_gtp_teid: item.ul_gtp_teid,
+                    });
+                }
+            }
+
+            (
+                imsi,
+                ho.source_enb_id.clone(),
+                ho.source_enb_ue_s1ap_id,
+                ho.source_stream_id,
+                ho.handover_type,
+                (!fwd_items.is_empty()).then_some(fwd_items),
+            )
+        };
+
+        let (imsi, source_enb_id, source_enb_ue_id, source_stream_id, handover_type, fwd_list) =
+            ho_cmd_plan;
+
+        let ho_cmd = HandoverCommand {
+            mme_ue_s1ap_id: ack.mme_ue_s1ap_id,
+            enb_ue_s1ap_id: source_enb_ue_id.value(),
+            handover_type,
+            e_rabs_subject_to_data_forwarding: fwd_list,
+            e_rabs_to_release: ack.e_rabs_failed_to_setup,
+            target_to_source_transparent_container: ack.target_to_source_transparent_container,
+            criticality_diagnostics: None,
+        };
+
+        if let Ok(source_tx) = self.resolve_operational_enb_tx(&source_enb_id) {
+            info!(
+                source_enb = %source_enb_id,
+                target_enb = enb_id,
+                %imsi,
+                "S1 Handover: sending HandoverCommand to source eNB"
+            );
+            let _ = source_tx
+                .send(OutboundSctpCmd::SendPdu {
+                    stream_id: source_stream_id,
+                    pdu: ho_cmd.to_pdu(),
+                    imsi: Some(imsi.to_string()),
+                    nas_msg_type: None,
+                    nas_msg_name: None,
+                    plain_nas_for_pcap: None,
+                    summary: Some(format!(
+                        "HandoverCommand (target={enb_id} -> source={source_enb_id}) IMSI={imsi}"
+                    )),
+                })
+                .await;
+        } else {
+            warn!(source_enb = %source_enb_id, %imsi, "source eNB no longer operational for HandoverCommand");
+        }
+
+        LoopAction::Continue
+    }
+
+    async fn handle_handover_failure(&self, enb_id: &str, pdu: S1apPdu) -> LoopAction {
+        let fail = match HandoverFailure::from_pdu(&pdu) {
+            Ok(f) => f,
+            Err(err) => {
+                warn!(enb_id, error = %err, "malformed HandoverFailure");
+                return LoopAction::Continue;
+            }
+        };
+
+        let mme_ue_id = MmeUeS1apId(fail.mme_ue_s1ap_id);
+        let Some((imsi, source_enb_id, source_enb_ue_id, source_stream_id)) =
+            self.ues.get_mut(&mme_ue_id).and_then(|mut ue| {
+                let ho = ue.pending_handover.take()?;
+                Some((
+                    ue.imsi.clone(),
+                    ho.source_enb_id,
+                    ho.source_enb_ue_s1ap_id,
+                    ho.source_stream_id,
+                ))
+            })
+        else {
+            warn!(enb_id, %mme_ue_id, "HandoverFailure without pending handover");
+            return LoopAction::Continue;
+        };
+
+        let prep_fail = HandoverPreparationFailure {
+            mme_ue_s1ap_id: fail.mme_ue_s1ap_id,
+            enb_ue_s1ap_id: source_enb_ue_id.value(),
+            cause: fail.cause,
+            criticality_diagnostics: None,
+        };
+
+        if let Ok(source_tx) = self.resolve_operational_enb_tx(&source_enb_id) {
+            warn!(
+                source_enb = %source_enb_id,
+                target_enb = enb_id,
+                %imsi,
+                cause = ?fail.cause,
+                "S1 Handover: target HandoverFailure -> forwarding HandoverPreparationFailure to source eNB"
+            );
+            let _ = source_tx
+                .send(OutboundSctpCmd::SendPdu {
+                    stream_id: source_stream_id,
+                    pdu: prep_fail.to_pdu(),
+                    imsi: Some(imsi.to_string()),
+                    nas_msg_type: None,
+                    nas_msg_name: None,
+                    plain_nas_for_pcap: None,
+                    summary: Some(format!(
+                        "HandoverPreparationFailure (cause={:?}) IMSI={imsi}",
+                        fail.cause
+                    )),
+                })
+                .await;
+        }
+
+        LoopAction::Continue
+    }
+
+    async fn handle_enb_status_transfer(&self, enb_id: &str, pdu: S1apPdu) -> LoopAction {
+        let st = match EnbStatusTransfer::from_pdu(&pdu) {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(enb_id, error = %err, "malformed ENBStatusTransfer");
+                return LoopAction::Continue;
+            }
+        };
+
+        let mme_ue_id = MmeUeS1apId(st.mme_ue_s1ap_id);
+        let Some((imsi, target_enb_id, target_enb_ue_id, target_stream_id)) =
+            self.ues.get(&mme_ue_id).and_then(|ue| {
+                let ho = ue.pending_handover.as_ref()?;
+                let target_ue_id = ho.target_enb_ue_s1ap_id?;
+                Some((
+                    ue.imsi.clone(),
+                    ho.target_enb_id.clone(),
+                    target_ue_id,
+                    ho.target_stream_id,
+                ))
+            })
+        else {
+            warn!(enb_id, %mme_ue_id, "ENBStatusTransfer without prepared target eNB");
+            return LoopAction::Continue;
+        };
+
+        let mme_st = MmeStatusTransfer {
+            mme_ue_s1ap_id: st.mme_ue_s1ap_id,
+            enb_ue_s1ap_id: target_enb_ue_id.value(),
+            status_transfer_container: st.status_transfer_container,
+        };
+
+        if let Ok(target_tx) = self.resolve_operational_enb_tx(&target_enb_id) {
+            info!(
+                source_enb = enb_id,
+                target_enb = %target_enb_id,
+                %imsi,
+                "S1 Handover: relaying ENBStatusTransfer -> MMEStatusTransfer to target eNB"
+            );
+            let _ = target_tx
+                .send(OutboundSctpCmd::SendPdu {
+                    stream_id: target_stream_id,
+                    pdu: mme_st.to_pdu(),
+                    imsi: Some(imsi.to_string()),
+                    nas_msg_type: None,
+                    nas_msg_name: None,
+                    plain_nas_for_pcap: None,
+                    summary: Some(format!(
+                        "MMEStatusTransfer (source={enb_id} -> target={target_enb_id}) IMSI={imsi}"
+                    )),
+                })
+                .await;
+        }
+
+        LoopAction::Continue
+    }
+
+    async fn handle_handover_notify(
+        &self,
+        enb_id: &str,
+        stream_id: u16,
+        pdu: S1apPdu,
+    ) -> LoopAction {
+        let notify = match HandoverNotify::from_pdu(&pdu) {
+            Ok(n) => n,
+            Err(err) => {
+                warn!(enb_id, error = %err, "malformed HandoverNotify");
+                return LoopAction::Continue;
+            }
+        };
+
+        let mme_ue_id = MmeUeS1apId(notify.mme_ue_s1ap_id);
+        let Ok(target_enb_ue_id) = EnbUeS1apId::new(notify.enb_ue_s1ap_id) else {
+            warn!(enb_id, %mme_ue_id, "invalid target eNB-UE-S1AP-ID in HandoverNotify");
+            return LoopAction::Continue;
+        };
+
+        // Atomically switch UE control-plane context to Target eNB and snapshot GTP-U switch plan
+        let notify_plan = {
+            let Some(mut ue) = self.ues.get_mut(&mme_ue_id) else {
+                warn!(enb_id, %mme_ue_id, "HandoverNotify for unknown UE");
+                return LoopAction::Continue;
+            };
+            let Some(ho) = ue.pending_handover.take() else {
+                warn!(enb_id, imsi = %ue.imsi, "HandoverNotify without pending handover");
+                return LoopAction::Continue;
+            };
+
+            self.ue_by_enb_pair.remove_if(
+                &(ho.source_enb_id.clone(), ho.source_enb_ue_s1ap_id),
+                |_, v| *v == mme_ue_id,
+            );
+
+            ue.enb_id = enb_id.to_string();
+            ue.enb_ue_s1ap_id = target_enb_ue_id;
+            ue.stream_id = stream_id;
+            ue.last_tai = Some(notify.tai);
+            ue.last_ecgi = Some(notify.eutran_cgi);
+            ue.nh = Some(ho.next_nh);
+            ue.ncc = ho.next_ncc;
+            ue.emm_state = EmmState::RegisteredConnected;
+            self.ue_by_enb_pair
+                .insert((enb_id.to_string(), target_enb_ue_id), mme_ue_id);
+
+            let mut switches = Vec::new();
+            for (ebi, target_dl_addr, target_dl_teid) in &ho.admitted_bearers {
+                if let Some(bearer) = ue.bearers.iter().find(|b| b.ebi == *ebi) {
+                    switches.push((*ebi, bearer.ul_teid, *target_dl_addr, *target_dl_teid));
+                }
+            }
+
+            (
+                ue.imsi.clone(),
+                ho.source_enb_id,
+                ho.source_enb_ue_s1ap_id,
+                ho.source_stream_id,
+                ho.next_ncc,
+                switches,
+            )
+        };
+
+        let (imsi, source_enb_id, source_enb_ue_id, source_stream_id, next_ncc, switches) =
+            notify_plan;
+
+        // Switch GTP-U DL endpoints to Target eNB & emit End Marker(s) to Source eNB
+        let mut switched_bearers = Vec::new();
+        for (ebi, ul_teid, target_dl_addr, target_dl_teid) in switches {
+            match self
+                .gtpu
+                .switch_dl_endpoint_with_end_marker(
+                    ul_teid,
+                    target_dl_addr,
+                    target_dl_teid,
+                    END_MARKER_BURST_COUNT,
+                )
+                .await
+            {
+                Ok(_) => {
+                    switched_bearers.push((ebi, target_dl_addr, target_dl_teid));
+                    info!(
+                        target_enb = enb_id,
+                        %imsi,
+                        ebi = ebi.value(),
+                        %ul_teid,
+                        %target_dl_addr,
+                        %target_dl_teid,
+                        "S1 Handover: switched GTP-U DL endpoint to target eNB and sent End Marker to source eNB"
+                    );
+                }
+                Err(err) => {
+                    warn!(target_enb = enb_id, %imsi, ebi = ebi.value(), error = %err, "S1 Handover GTP-U switch failed");
+                }
+            }
+        }
+
+        if !switched_bearers.is_empty() {
+            if let Some(mut ue) = self.ues.get_mut(&mme_ue_id) {
+                for (ebi, target_dl_addr, target_dl_teid) in switched_bearers {
+                    if let Some(bearer) = ue.bearers.iter_mut().find(|b| b.ebi == ebi) {
+                        bearer.dl_addr = Some(target_dl_addr);
+                        bearer.dl_teid = Some(target_dl_teid);
+                        bearer.is_endc_sgnb = false;
+                    }
+                }
+            }
+        }
+
+        // Send UEContextReleaseCommand(SuccessfulHandover) to Source eNB
+        let rel_cmd = UeContextReleaseCommand {
+            ue_s1ap_ids: UeS1apIds::UeS1apIdPair(UeS1apIdPair {
+                mme_ue_s1ap_id: mme_ue_id.value(),
+                enb_ue_s1ap_id: source_enb_ue_id.value(),
+            }),
+            cause: Cause::RadioNetwork(CauseRadioNetwork::SuccessfulHandover),
+        };
+
+        if let Ok(source_tx) = self.resolve_operational_enb_tx(&source_enb_id) {
+            info!(
+                source_enb = %source_enb_id,
+                target_enb = enb_id,
+                %imsi,
+                ncc = next_ncc,
+                "S1 Handover complete -> releasing source eNB context"
+            );
+            let _ = source_tx
+                .send(OutboundSctpCmd::SendPdu {
+                    stream_id: source_stream_id,
+                    pdu: rel_cmd.to_pdu(),
+                    imsi: Some(imsi.to_string()),
+                    nas_msg_type: None,
+                    nas_msg_name: None,
+                    plain_nas_for_pcap: None,
+                    summary: Some(format!(
+                        "UEContextReleaseCommand (SuccessfulHandover to {enb_id}) IMSI={imsi}"
+                    )),
+                })
+                .await;
+        }
+
+        LoopAction::Continue
+    }
+
+    async fn handle_handover_cancel(
+        &self,
+        assoc: &dyn SctpAssociation,
+        enb_id: &str,
+        stream_id: u16,
+        pdu: S1apPdu,
+    ) -> LoopAction {
+        let cancel = match HandoverCancel::from_pdu(&pdu) {
+            Ok(c) => c,
+            Err(err) => {
+                warn!(enb_id, error = %err, "malformed HandoverCancel");
+                return LoopAction::Continue;
+            }
+        };
+
+        let mme_ue_id = MmeUeS1apId(cancel.mme_ue_s1ap_id);
+        let (imsi_opt, target_release) = match self.ues.get_mut(&mme_ue_id) {
+            Some(mut ue) => {
+                let imsi = ue.imsi.clone();
+                let target_rel = ue.pending_handover.take().and_then(|ho| {
+                    ho.target_enb_ue_s1ap_id
+                        .map(|target_ue_id| (ho.target_enb_id, target_ue_id, ho.target_stream_id))
+                });
+                (Some(imsi.to_string()), target_rel)
+            }
+            None => (None, None),
+        };
+
+        // If target eNB already allocated an eNB-UE-S1AP-ID, release it with HandoverCancelled
+        if let Some((target_enb_id, target_ue_id, target_stream_id)) = target_release {
+            if let Ok(target_tx) = self.resolve_operational_enb_tx(&target_enb_id) {
+                let rel_cmd = UeContextReleaseCommand {
+                    ue_s1ap_ids: UeS1apIds::UeS1apIdPair(UeS1apIdPair {
+                        mme_ue_s1ap_id: cancel.mme_ue_s1ap_id,
+                        enb_ue_s1ap_id: target_ue_id.value(),
+                    }),
+                    cause: Cause::RadioNetwork(CauseRadioNetwork::HandoverCancelled),
+                };
+                info!(
+                    source_enb = enb_id,
+                    target_enb = %target_enb_id,
+                    imsi = ?imsi_opt,
+                    "S1 HandoverCancel -> releasing prepared target eNB resources"
+                );
+                let _ = target_tx
+                    .send(OutboundSctpCmd::SendPdu {
+                        stream_id: target_stream_id,
+                        pdu: rel_cmd.to_pdu(),
+                        imsi: imsi_opt.clone(),
+                        nas_msg_type: None,
+                        nas_msg_name: None,
+                        plain_nas_for_pcap: None,
+                        summary: Some(format!(
+                            "UEContextReleaseCommand (HandoverCancelled) on target={target_enb_id}"
+                        )),
+                    })
+                    .await;
+            }
+        }
+
+        let ack = HandoverCancelAcknowledge {
+            mme_ue_s1ap_id: cancel.mme_ue_s1ap_id,
+            enb_ue_s1ap_id: cancel.enb_ue_s1ap_id,
+            criticality_diagnostics: None,
+        };
+
+        self.send_dl_s1ap(
+            assoc,
+            enb_id,
+            stream_id,
+            ack.to_pdu(),
+            imsi_opt,
+            None,
+            None,
+            None,
+            Some(format!(
+                "HandoverCancelAcknowledge (cause={:?}) mme_ue_id={}",
+                cancel.cause, cancel.mme_ue_s1ap_id
+            )),
+        )
+        .await
+    }
+
+    // ========================================================================
+    // Procedure 12: Context Mod, Config Update, NAS Non-Delivery & Secondary RAT
+    // (Procs 16, 21, 29, 30, 62)
+    // ========================================================================
+
+    fn handle_ue_context_modification_response(&self, enb_id: &str, pdu: S1apPdu) {
+        let resp = match UeContextModificationResponse::from_pdu(&pdu) {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(enb_id, error = %err, "malformed UEContextModificationResponse");
+                return;
+            }
+        };
+        let mme_ue_id = MmeUeS1apId(resp.mme_ue_s1ap_id);
+        let imsi = self.ues.get(&mme_ue_id).map(|u| u.imsi.to_string());
+        info!(enb_id, %mme_ue_id, imsi = ?imsi, "received UEContextModificationResponse");
+    }
+
+    fn handle_ue_context_modification_failure(&self, enb_id: &str, pdu: S1apPdu) {
+        let fail = match UeContextModificationFailure::from_pdu(&pdu) {
+            Ok(f) => f,
+            Err(err) => {
+                warn!(enb_id, error = %err, "malformed UEContextModificationFailure");
+                return;
+            }
+        };
+        let mme_ue_id = MmeUeS1apId(fail.mme_ue_s1ap_id);
+        let imsi = self.ues.get(&mme_ue_id).map(|u| u.imsi.to_string());
+        warn!(
+            enb_id,
+            %mme_ue_id,
+            imsi = ?imsi,
+            cause = ?fail.cause,
+            "received UEContextModificationFailure"
+        );
+    }
+
+    async fn handle_enb_configuration_update(
+        &self,
+        assoc: &dyn SctpAssociation,
+        enb_id: &str,
+        pdu: S1apPdu,
+    ) -> LoopAction {
+        let req = match EnbConfigurationUpdate::from_pdu(&pdu) {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(enb_id, error = %err, "malformed ENBConfigurationUpdate");
+                return LoopAction::Continue;
+            }
+        };
+
+        if let Some(mut handle) = self.enbs.get_mut(enb_id) {
+            if let Some(name) = req.enb_name.clone() {
+                handle.enb_name = Some(name);
+            }
+            if let Some(tas) = &req.supported_tas {
+                handle.supported_tacs = tas.iter().map(|ta| ta.tac).collect();
+                let mut plmns = Vec::new();
+                for ta in tas {
+                    for &plmn in &ta.broadcast_plmns {
+                        if !plmns.contains(&plmn) {
+                            plmns.push(plmn);
+                        }
+                    }
+                }
+                handle.supported_plmns = plmns;
+            }
+        }
+
+        info!(
+            enb_id,
+            enb_name = ?req.enb_name,
+            tas = ?req.supported_tas.as_ref().map(Vec::len),
+            "applied ENBConfigurationUpdate"
+        );
+        self.emit_event(SignalingEvent {
+            seq: 0,
+            timestamp_ns: 0,
+            topic: "enb".to_string(),
+            direction: "INTERNAL".to_string(),
+            layer: "S1AP".to_string(),
+            enb_id: Some(enb_id.to_string()),
+            imsi: None,
+            mme_ue_s1ap_id: None,
+            enb_ue_s1ap_id: None,
+            s1ap_procedure: Some("ENBConfigurationUpdate".to_string()),
+            nas_msg: None,
+            summary: format!("Updated configuration for eNB={enb_id}"),
+            fault_applied: None,
+            raw_hex: None,
+        });
+
+        let ack = EnbConfigurationUpdateAcknowledge {
+            criticality_diagnostics: None,
+        };
+        self.send_dl_s1ap(
+            assoc,
+            enb_id,
+            0,
+            ack.to_pdu(),
+            None,
+            None,
+            None,
+            None,
+            Some(format!("ENBConfigurationUpdateAcknowledge to eNB={enb_id}")),
+        )
+        .await
+    }
+
+    fn handle_mme_configuration_update_acknowledge(&self, enb_id: &str, pdu: S1apPdu) {
+        match MmeConfigurationUpdateAcknowledge::from_pdu(&pdu) {
+            Ok(_) => info!(enb_id, "received MMEConfigurationUpdateAcknowledge"),
+            Err(err) => warn!(enb_id, error = %err, "malformed MMEConfigurationUpdateAcknowledge"),
+        }
+    }
+
+    fn handle_mme_configuration_update_failure(&self, enb_id: &str, pdu: S1apPdu) {
+        match MmeConfigurationUpdateFailure::from_pdu(&pdu) {
+            Ok(fail) => warn!(
+                enb_id,
+                cause = ?fail.cause,
+                time_to_wait = ?fail.time_to_wait,
+                "received MMEConfigurationUpdateFailure"
+            ),
+            Err(err) => warn!(enb_id, error = %err, "malformed MMEConfigurationUpdateFailure"),
+        }
+    }
+
+    fn handle_nas_non_delivery_indication(&self, enb_id: &str, pdu: S1apPdu) {
+        let ind = match NasNonDeliveryIndication::from_pdu(&pdu) {
+            Ok(i) => i,
+            Err(err) => {
+                warn!(enb_id, error = %err, "malformed NASNonDeliveryIndication");
+                return;
+            }
+        };
+
+        let mme_ue_id = MmeUeS1apId(ind.mme_ue_s1ap_id);
+        let imsi = self.ues.get(&mme_ue_id).map(|u| u.imsi.to_string());
+        warn!(
+            enb_id,
+            %mme_ue_id,
+            enb_ue_id = ind.enb_ue_s1ap_id,
+            imsi = ?imsi,
+            cause = ?ind.cause,
+            nas_len = ind.nas_pdu.as_bytes().len(),
+            "received NASNonDeliveryIndication from eNB"
+        );
+
+        self.emit_event(SignalingEvent {
+            seq: 0,
+            timestamp_ns: 0,
+            topic: "nas".to_string(),
+            direction: "UL".to_string(),
+            layer: "S1AP".to_string(),
+            enb_id: Some(enb_id.to_string()),
+            imsi,
+            mme_ue_s1ap_id: Some(ind.mme_ue_s1ap_id),
+            enb_ue_s1ap_id: Some(ind.enb_ue_s1ap_id),
+            s1ap_procedure: Some("NASNonDeliveryIndication".to_string()),
+            nas_msg: None,
+            summary: format!(
+                "NASNonDeliveryIndication (cause={:?}, nas_len={}B)",
+                ind.cause,
+                ind.nas_pdu.as_bytes().len()
+            ),
+            fault_applied: None,
+            raw_hex: Some(hex::encode(ind.nas_pdu.as_bytes())),
+        });
+    }
+
+    fn handle_secondary_rat_data_usage_report(&self, enb_id: &str, pdu: S1apPdu) {
+        let report = match SecondaryRatDataUsageReport::from_pdu(&pdu) {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(enb_id, error = %err, "malformed SecondaryRATDataUsageReport");
+                return;
+            }
+        };
+
+        let mut ul_delta = 0u64;
+        let mut dl_delta = 0u64;
+        for bearer_report in &report.secondary_rat_data_usage_report_list {
+            for usage in &bearer_report.e_rab_usage_report_list {
+                ul_delta = ul_delta.saturating_add(usage.usage_count_ul);
+                dl_delta = dl_delta.saturating_add(usage.usage_count_dl);
+            }
+        }
+
+        let mme_ue_id = MmeUeS1apId(report.mme_ue_s1ap_id);
+        let (imsi, total_ul, total_dl) = if let Some(mut ue) = self.ues.get_mut(&mme_ue_id) {
+            ue.secondary_rat_usage_ul = ue.secondary_rat_usage_ul.saturating_add(ul_delta);
+            ue.secondary_rat_usage_dl = ue.secondary_rat_usage_dl.saturating_add(dl_delta);
+            (
+                Some(ue.imsi.to_string()),
+                ue.secondary_rat_usage_ul,
+                ue.secondary_rat_usage_dl,
+            )
+        } else {
+            (None, ul_delta, dl_delta)
+        };
+
+        info!(
+            enb_id,
+            %mme_ue_id,
+            imsi = ?imsi,
+            ul_delta,
+            dl_delta,
+            total_ul,
+            total_dl,
+            "accumulated SecondaryRATDataUsageReport"
+        );
+
+        self.emit_event(SignalingEvent {
+            seq: 0,
+            timestamp_ns: 0,
+            topic: "endc".to_string(),
+            direction: "UL".to_string(),
+            layer: "S1AP".to_string(),
+            enb_id: Some(enb_id.to_string()),
+            imsi,
+            mme_ue_s1ap_id: Some(report.mme_ue_s1ap_id),
+            enb_ue_s1ap_id: Some(report.enb_ue_s1ap_id),
+            s1ap_procedure: Some("SecondaryRATDataUsageReport".to_string()),
+            nas_msg: None,
+            summary: format!(
+                "SecondaryRATDataUsageReport (+UL={ul_delta}B/+DL={dl_delta}B, total UL={total_ul}B/DL={total_dl}B)"
+            ),
+            fault_applied: None,
+            raw_hex: None,
+        });
+    }
+
+    // ========================================================================
     // Internal Helpers
     // ========================================================================
 
@@ -3652,6 +5447,29 @@ impl MmeEngine {
             return cfg.s1_u.bind_addr;
         }
         assoc.local_addr().ip()
+    }
+
+    fn resolve_gtpu_advertise_ip_for_enb(&self, enb_id: &str, cfg: &MmeConfig) -> IpAddr {
+        if let Ok(local) = self.gtpu.local_addr() {
+            if !local.ip().is_unspecified() {
+                return local.ip();
+            }
+        }
+        if !cfg.s1_u.bind_addr.is_unspecified() {
+            return cfg.s1_u.bind_addr;
+        }
+        self.enbs
+            .get(enb_id)
+            .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |h| h.local_addr.ip())
+    }
+
+    fn remove_single_bearer(&self, mme_ue_id: MmeUeS1apId, e_rab_id: u8) {
+        if let Some(mut ue) = self.ues.get_mut(&mme_ue_id) {
+            if let Some(pos) = ue.bearers.iter().position(|b| b.ebi.value() == e_rab_id) {
+                let removed = ue.bearers.remove(pos);
+                let _ = self.gtpu.tunnels().remove_tunnel(removed.ul_teid);
+            }
+        }
     }
 
     fn resolve_operational_enb_tx(
@@ -4027,17 +5845,152 @@ fn peek_nas_msg_type_from_s1ap(pdu: &S1apPdu) -> Option<u8> {
     }
 }
 
+fn build_erab_qos(bearer: &BearerContext) -> ERabLevelQosParameters {
+    build_erab_qos_from_params(
+        bearer.qci,
+        bearer.gbr_dl,
+        bearer.gbr_ul,
+        bearer.mbr_dl,
+        bearer.mbr_ul,
+    )
+}
+
+fn build_erab_qos_from_params(
+    qci: Qci,
+    gbr_dl: Option<u64>,
+    gbr_ul: Option<u64>,
+    mbr_dl: Option<u64>,
+    mbr_ul: Option<u64>,
+) -> ERabLevelQosParameters {
+    let gbr_qos = if gbr_dl.is_some() || gbr_ul.is_some() || mbr_dl.is_some() || mbr_ul.is_some() {
+        let g_dl = gbr_dl.unwrap_or(0).min(MAX_BIT_RATE);
+        let g_ul = gbr_ul.unwrap_or(0).min(MAX_BIT_RATE);
+        let m_dl = mbr_dl.unwrap_or(g_dl).max(g_dl).min(MAX_BIT_RATE);
+        let m_ul = mbr_ul.unwrap_or(g_ul).max(g_ul).min(MAX_BIT_RATE);
+        Some(GbrQosInfo {
+            max_bitrate_dl: m_dl,
+            max_bitrate_ul: m_ul,
+            guaranteed_bitrate_dl: g_dl,
+            guaranteed_bitrate_ul: g_ul,
+        })
+    } else {
+        None
+    };
+    ERabLevelQosParameters {
+        qci: qci.value(),
+        arp_priority: 1,
+        pre_emption_capability: false,
+        pre_emption_vulnerability: true,
+        gbr_qos,
+    }
+}
+
+/// Encodes a bitrate in bps into a TS 24.008 §10.5.6.5 `(base_octet, ext_octet)` pair.
+fn encode_nas_qos_bitrate(bps: u64) -> (u8, u8) {
+    if bps == 0 {
+        return (0xFF, 0x00);
+    }
+    let kbps = (bps / 1000).max(1);
+    if kbps <= 63 {
+        (kbps as u8, 0x00)
+    } else if kbps <= 568 {
+        let v = 0x40u64.saturating_add((kbps - 64) / 8);
+        (v.min(0x7F) as u8, 0x00)
+    } else if kbps <= 8640 {
+        let v = 0x80u64.saturating_add((kbps - 576) / 64);
+        (v.min(0xFE) as u8, 0x00)
+    } else if kbps <= 16_000 {
+        let ext = 0x01u64.saturating_add(kbps.saturating_sub(8700) / 100);
+        (0xFE, ext.min(0x4A) as u8)
+    } else if kbps <= 128_000 {
+        let ext = 0x4Bu64.saturating_add((kbps - 16_000) / 1000);
+        (0xFE, ext.min(0xBA) as u8)
+    } else {
+        let ext = 0xBBu64.saturating_add((kbps - 128_000) / 2000);
+        (0xFE, ext.min(0xFA) as u8)
+    }
+}
+
+fn build_nas_eps_qos(
+    qci: Qci,
+    gbr_dl: Option<u64>,
+    gbr_ul: Option<u64>,
+    mbr_dl: Option<u64>,
+    mbr_ul: Option<u64>,
+) -> EpsQualityOfService {
+    if gbr_dl.is_none() && gbr_ul.is_none() && mbr_dl.is_none() && mbr_ul.is_none() {
+        return EpsQualityOfService::non_gbr(qci.value());
+    }
+    let g_dl = gbr_dl.unwrap_or(0);
+    let g_ul = gbr_ul.unwrap_or(0);
+    let m_dl = mbr_dl.unwrap_or(g_dl).max(g_dl);
+    let m_ul = mbr_ul.unwrap_or(g_ul).max(g_ul);
+
+    let (m_ul_b, m_ul_e) = encode_nas_qos_bitrate(m_ul);
+    let (m_dl_b, m_dl_e) = encode_nas_qos_bitrate(m_dl);
+    let (g_ul_b, g_ul_e) = encode_nas_qos_bitrate(g_ul);
+    let (g_dl_b, g_dl_e) = encode_nas_qos_bitrate(g_dl);
+
+    let needs_ext = m_ul_e != 0 || m_dl_e != 0 || g_ul_e != 0 || g_dl_e != 0;
+    EpsQualityOfService {
+        qci: qci.value(),
+        bitrates: Some(EpsQosBitrates {
+            max_ul: m_ul_b,
+            max_dl: m_dl_b,
+            guaranteed_ul: g_ul_b,
+            guaranteed_dl: g_dl_b,
+        }),
+        bitrates_ext: needs_ext.then_some(EpsQosBitrates {
+            max_ul: m_ul_e,
+            max_dl: m_dl_e,
+            guaranteed_ul: g_ul_e,
+            guaranteed_dl: g_dl_e,
+        }),
+        bitrates_ext2: None,
+    }
+}
+
 fn s1ap_pdu_name(pdu: &S1apPdu) -> &'static str {
     match (pdu.choice(), pdu.procedure()) {
-        (PduChoice::InitiatingMessage, Some(ProcedureCode::S1Setup)) => "S1SetupRequest",
-        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::S1Setup)) => "S1SetupResponse",
-        (PduChoice::UnsuccessfulOutcome, Some(ProcedureCode::S1Setup)) => "S1SetupFailure",
-        (PduChoice::InitiatingMessage, Some(ProcedureCode::InitialUeMessage)) => "InitialUEMessage",
-        (PduChoice::InitiatingMessage, Some(ProcedureCode::DownlinkNasTransport)) => {
-            "DownlinkNASTransport"
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::HandoverPreparation)) => {
+            "HandoverRequired"
         }
-        (PduChoice::InitiatingMessage, Some(ProcedureCode::UplinkNasTransport)) => {
-            "UplinkNASTransport"
+        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::HandoverPreparation)) => {
+            "HandoverCommand"
+        }
+        (PduChoice::UnsuccessfulOutcome, Some(ProcedureCode::HandoverPreparation)) => {
+            "HandoverPreparationFailure"
+        }
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::HandoverResourceAllocation)) => {
+            "HandoverRequest"
+        }
+        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::HandoverResourceAllocation)) => {
+            "HandoverRequestAcknowledge"
+        }
+        (PduChoice::UnsuccessfulOutcome, Some(ProcedureCode::HandoverResourceAllocation)) => {
+            "HandoverFailure"
+        }
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::HandoverNotification)) => {
+            "HandoverNotify"
+        }
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::PathSwitchRequest)) => {
+            "PathSwitchRequest"
+        }
+        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::PathSwitchRequest)) => {
+            "PathSwitchRequestAcknowledge"
+        }
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::HandoverCancel)) => "HandoverCancel",
+        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::HandoverCancel)) => {
+            "HandoverCancelAcknowledge"
+        }
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::ERabSetup)) => "E-RABSetupRequest",
+        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::ERabSetup)) => "E-RABSetupResponse",
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::ERabModify)) => "E-RABModifyRequest",
+        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::ERabModify)) => "E-RABModifyResponse",
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::ERabRelease)) => "E-RABReleaseCommand",
+        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::ERabRelease)) => "E-RABReleaseResponse",
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::ERabReleaseIndication)) => {
+            "E-RABReleaseIndication"
         }
         (PduChoice::InitiatingMessage, Some(ProcedureCode::InitialContextSetup)) => {
             "InitialContextSetupRequest"
@@ -4048,14 +6001,37 @@ fn s1ap_pdu_name(pdu: &S1apPdu) -> &'static str {
         (PduChoice::UnsuccessfulOutcome, Some(ProcedureCode::InitialContextSetup)) => {
             "InitialContextSetupFailure"
         }
-        (PduChoice::InitiatingMessage, Some(ProcedureCode::ERabModificationIndication)) => {
-            "E-RABModificationIndication"
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::Paging)) => "Paging",
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::DownlinkNasTransport)) => {
+            "DownlinkNASTransport"
         }
-        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::ERabModificationIndication)) => {
-            "E-RABModificationConfirm"
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::InitialUeMessage)) => "InitialUEMessage",
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::UplinkNasTransport)) => {
+            "UplinkNASTransport"
         }
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::Reset)) => "Reset",
+        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::Reset)) => "ResetAcknowledge",
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::ErrorIndication)) => "ErrorIndication",
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::NasNonDeliveryIndication)) => {
+            "NASNonDeliveryIndication"
+        }
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::S1Setup)) => "S1SetupRequest",
+        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::S1Setup)) => "S1SetupResponse",
+        (PduChoice::UnsuccessfulOutcome, Some(ProcedureCode::S1Setup)) => "S1SetupFailure",
         (PduChoice::InitiatingMessage, Some(ProcedureCode::UeContextReleaseRequest)) => {
             "UEContextReleaseRequest"
+        }
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::UeContextModification)) => {
+            "UEContextModificationRequest"
+        }
+        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::UeContextModification)) => {
+            "UEContextModificationResponse"
+        }
+        (PduChoice::UnsuccessfulOutcome, Some(ProcedureCode::UeContextModification)) => {
+            "UEContextModificationFailure"
+        }
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::UeCapabilityInfoIndication)) => {
+            "UECapabilityInfoIndication"
         }
         (PduChoice::InitiatingMessage, Some(ProcedureCode::UeContextRelease)) => {
             "UEContextReleaseCommand"
@@ -4063,18 +6039,40 @@ fn s1ap_pdu_name(pdu: &S1apPdu) -> &'static str {
         (PduChoice::SuccessfulOutcome, Some(ProcedureCode::UeContextRelease)) => {
             "UEContextReleaseComplete"
         }
-        (PduChoice::InitiatingMessage, Some(ProcedureCode::Paging)) => "Paging",
-        (PduChoice::InitiatingMessage, Some(ProcedureCode::PathSwitchRequest)) => {
-            "PathSwitchRequest"
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::EnbStatusTransfer)) => {
+            "ENBStatusTransfer"
         }
-        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::PathSwitchRequest)) => {
-            "PathSwitchRequestAcknowledge"
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::MmeStatusTransfer)) => {
+            "MMEStatusTransfer"
         }
-        (PduChoice::InitiatingMessage, Some(ProcedureCode::Reset)) => "Reset",
-        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::Reset)) => "ResetAcknowledge",
-        (PduChoice::InitiatingMessage, Some(ProcedureCode::ErrorIndication)) => "ErrorIndication",
-        (PduChoice::InitiatingMessage, Some(ProcedureCode::UeCapabilityInfoIndication)) => {
-            "UECapabilityInfoIndication"
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::EnbConfigurationUpdate)) => {
+            "ENBConfigurationUpdate"
+        }
+        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::EnbConfigurationUpdate)) => {
+            "ENBConfigurationUpdateAcknowledge"
+        }
+        (PduChoice::UnsuccessfulOutcome, Some(ProcedureCode::EnbConfigurationUpdate)) => {
+            "ENBConfigurationUpdateFailure"
+        }
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::MmeConfigurationUpdate)) => {
+            "MMEConfigurationUpdate"
+        }
+        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::MmeConfigurationUpdate)) => {
+            "MMEConfigurationUpdateAcknowledge"
+        }
+        (PduChoice::UnsuccessfulOutcome, Some(ProcedureCode::MmeConfigurationUpdate)) => {
+            "MMEConfigurationUpdateFailure"
+        }
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::OverloadStart)) => "OverloadStart",
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::OverloadStop)) => "OverloadStop",
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::ERabModificationIndication)) => {
+            "E-RABModificationIndication"
+        }
+        (PduChoice::SuccessfulOutcome, Some(ProcedureCode::ERabModificationIndication)) => {
+            "E-RABModificationConfirm"
+        }
+        (PduChoice::InitiatingMessage, Some(ProcedureCode::SecondaryRatDataUsageReport)) => {
+            "SecondaryRATDataUsageReport"
         }
         _ => "S1AP-PDU",
     }
@@ -4107,7 +6105,34 @@ fn plain_nas_name(msg: &PlainNasMessage) -> &'static str {
             EmmMessage::IdentityResponse(_) => "IdentityResponse",
             EmmMessage::EmmStatus(_) => "EmmStatus",
         },
-        PlainNasMessage::Esm(_) => "ESM",
+        PlainNasMessage::Esm(esm) => match esm {
+            EsmMessage::PdnConnectivityRequest(_) => "PdnConnectivityRequest",
+            EsmMessage::PdnConnectivityReject(_) => "PdnConnectivityReject",
+            EsmMessage::ActivateDefaultEpsBearerContextRequest(_) => {
+                "ActivateDefaultEpsBearerContextRequest"
+            }
+            EsmMessage::ActivateDefaultEpsBearerContextAccept(_) => {
+                "ActivateDefaultEpsBearerContextAccept"
+            }
+            EsmMessage::ActivateDefaultEpsBearerContextReject(_) => {
+                "ActivateDefaultEpsBearerContextReject"
+            }
+            EsmMessage::ActivateDedicatedEpsBearerContextRequest(_) => {
+                "ActivateDedicatedEpsBearerContextRequest"
+            }
+            EsmMessage::ActivateDedicatedEpsBearerContextAccept(_) => {
+                "ActivateDedicatedEpsBearerContextAccept"
+            }
+            EsmMessage::ActivateDedicatedEpsBearerContextReject(_) => {
+                "ActivateDedicatedEpsBearerContextReject"
+            }
+            EsmMessage::EsmInformationRequest(_) => "EsmInformationRequest",
+            EsmMessage::EsmInformationResponse(_) => "EsmInformationResponse",
+            EsmMessage::DeactivateEpsBearerContextRequest(_) => {
+                "DeactivateEpsBearerContextRequest"
+            }
+            EsmMessage::DeactivateEpsBearerContextAccept(_) => "DeactivateEpsBearerContextAccept",
+        },
     }
 }
 
@@ -4134,6 +6159,20 @@ fn nas_msg_type_name(msg_type: u8) -> &'static str {
         emm_msg_type::SECURITY_MODE_COMPLETE => "SecurityModeComplete",
         emm_msg_type::SECURITY_MODE_REJECT => "SecurityModeReject",
         emm_msg_type::EMM_STATUS => "EmmStatus",
+        esm_msg_type::ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_REQUEST => {
+            "ActivateDefaultEpsBearerContextRequest"
+        }
+        esm_msg_type::ACTIVATE_DEDICATED_EPS_BEARER_CONTEXT_REQUEST => {
+            "ActivateDedicatedEpsBearerContextRequest"
+        }
+        esm_msg_type::ACTIVATE_DEDICATED_EPS_BEARER_CONTEXT_ACCEPT => {
+            "ActivateDedicatedEpsBearerContextAccept"
+        }
+        esm_msg_type::DEACTIVATE_EPS_BEARER_CONTEXT_REQUEST => {
+            "DeactivateEpsBearerContextRequest"
+        }
+        esm_msg_type::DEACTIVATE_EPS_BEARER_CONTEXT_ACCEPT => "DeactivateEpsBearerContextAccept",
+        0xc9 => "ModifyEpsBearerContextRequest",
         _ => "NAS",
     }
 }

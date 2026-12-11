@@ -852,6 +852,96 @@ pub fn udp_ipv4_checksum(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, udp_segment: &[u8])
     }
 }
 
+/// Folds a 32-bit ones'-complement accumulator into a 16-bit value without inverting.
+#[inline]
+fn fold_ones_complement(mut sum: u32) -> u32 {
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    sum
+}
+
+/// Computes the 16-bit big-endian word sum of a 64-bit integer in O(1).
+#[inline]
+pub const fn sum_u64_be_words(value: u64) -> u32 {
+    let hi = (value >> 32) as u32;
+    let lo = value as u32;
+    (hi >> 16) + (hi & 0xFFFF) + (lo >> 16) + (lo & 0xFFFF)
+}
+
+/// Performs an O(1) RFC 1624 incremental checksum update when a single aligned 16-bit
+/// word changes from `old_val` to `new_val`.
+#[inline]
+pub const fn checksum_update_u16(old_checksum: u16, old_val: u16, new_val: u16) -> u16 {
+    let mut sum = (!old_checksum as u32) + (!old_val as u32) + (new_val as u32);
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    !(sum as u16)
+}
+
+/// Pre-computes the folded RFC 768 ones'-complement base sum for an IPv4 + UDP + `"MMET"`
+/// probe packet whose variable fields are `seq_no` (`payload[8..16]`) and `tx_timestamp_ns`
+/// (`payload[16..24]`).
+///
+/// `payload_tail` is the static slice following the 24-byte `"MMET"` header (`payload[24..]`),
+/// which may have either even or odd length.
+pub fn udp_ipv4_mmet_base_sum(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    flow_id: u32,
+    payload_tail: &[u8],
+) -> u32 {
+    let udp_len = (UDP_HEADER_LEN + MMET_HEADER_LEN + payload_tail.len()) as u32;
+    let src = src_ip.octets();
+    let dst = dst_ip.octets();
+
+    let mut sum: u32 = 0;
+    // IPv4 pseudo-header
+    sum += u16::from_be_bytes([src[0], src[1]]) as u32;
+    sum += u16::from_be_bytes([src[2], src[3]]) as u32;
+    sum += u16::from_be_bytes([dst[0], dst[1]]) as u32;
+    sum += u16::from_be_bytes([dst[2], dst[3]]) as u32;
+    sum += IP_PROTO_UDP as u32;
+    sum += udp_len;
+
+    // UDP header (checksum field = 0)
+    sum += src_port as u32;
+    sum += dst_port as u32;
+    sum += udp_len;
+
+    // Static MMET prefix: magic (bytes 0..4) + flow_id (bytes 4..8)
+    sum += (MMET_MAGIC >> 16) & 0xFFFF;
+    sum += MMET_MAGIC & 0xFFFF;
+    sum += (flow_id >> 16) & 0xFFFF;
+    sum += flow_id & 0xFFFF;
+
+    // Static payload tail starting at even byte offset 24
+    sum += internet_checksum_sum(payload_tail);
+
+    fold_ones_complement(sum)
+}
+
+/// Computes the exact RFC 768 UDP checksum in O(1) from a precomputed [`udp_ipv4_mmet_base_sum`]
+/// and the per-packet `(seq_no, tx_timestamp_ns)` fields.
+#[inline]
+pub const fn udp_ipv4_checksum_incremental(
+    base_sum: u32,
+    seq_no: u64,
+    tx_timestamp_ns: u64,
+) -> u16 {
+    let mut sum = base_sum + sum_u64_be_words(seq_no) + sum_u64_be_words(tx_timestamp_ns);
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    let csum = !(sum as u16);
+    if csum == 0 {
+        0xFFFF
+    } else {
+        csum
+    }
+}
+
 // ============================================================================
 // Inner IPv4 + UDP + ICMP Builders and Parsers
 // ============================================================================
@@ -1310,6 +1400,240 @@ impl MmetProbeHeader {
     }
 }
 
+/// Inline stack buffer capacity for zero-allocation GTP-U TX packet assembly (`<= 2048` bytes).
+pub const INLINE_PACKET_BUF_CAP: usize = 2048;
+
+/// Zero-allocation pre-built GTP-U + Inner IPv4 + Inner UDP + `"MMET"` packet template
+/// with O(1) incremental IPv4 and UDP checksum updates.
+///
+/// For standard packets (`wire_len <= 2048`), the entire frame lives inside an inline
+/// `[u8; 2048]` buffer (zero heap allocations on construction or transmission). Jumbo frames
+/// larger than 2048 bytes transparently fall back to a single pre-allocated `Vec<u8>`.
+#[derive(Debug, Clone)]
+pub struct UdpMmetPacketTemplate {
+    inline_buf: [u8; INLINE_PACKET_BUF_CAP],
+    jumbo_buf: Option<Vec<u8>>,
+    wire_len: usize,
+    inner_len: usize,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    dscp: u8,
+    src_port: u16,
+    dst_port: u16,
+    flow_id: u32,
+    peer_dl_teid: Teid,
+    ip_base_sum: u32,
+    udp_base_sum: u32,
+}
+
+impl UdpMmetPacketTemplate {
+    /// Builds a pre-populated GTP-U `G-PDU` + Inner IPv4 + UDP + `"MMET"` template filled with
+    /// deterministic `0x5A` payload padding and precomputed IPv4/UDP checksum base sums.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        peer_dl_teid: Teid,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        dscp: u8,
+        src_port: u16,
+        dst_port: u16,
+        flow_id: u32,
+        payload_size: usize,
+    ) -> Result<Self, GtpuError> {
+        if payload_size < MMET_HEADER_LEN {
+            return Err(GtpuError::PacketTooShort {
+                expected: MMET_HEADER_LEN,
+                actual: payload_size,
+            });
+        }
+        let udp_len = UDP_HEADER_LEN + payload_size;
+        let inner_len = IPV4_HEADER_LEN + udp_len;
+        if inner_len > u16::MAX as usize {
+            return Err(GtpuError::PayloadTooLarge {
+                length: inner_len,
+                max: u16::MAX as usize,
+            });
+        }
+        let wire_len = GTPU_MANDATORY_HEADER_LEN + inner_len;
+
+        let jumbo_buf = if wire_len > INLINE_PACKET_BUF_CAP {
+            Some(vec![0x5Au8; wire_len])
+        } else {
+            None
+        };
+
+        let mut tpl = Self {
+            inline_buf: [0x5Au8; INLINE_PACKET_BUF_CAP],
+            jumbo_buf,
+            wire_len,
+            inner_len,
+            src_ip,
+            dst_ip,
+            dscp,
+            src_port,
+            dst_port,
+            flow_id,
+            peer_dl_teid,
+            ip_base_sum: 0,
+            udp_base_sum: 0,
+        };
+        tpl.populate_static_headers();
+        Ok(tpl)
+    }
+
+    #[inline]
+    fn buf_mut(&mut self) -> &mut [u8] {
+        match self.jumbo_buf {
+            Some(ref mut v) => &mut v[..self.wire_len],
+            None => &mut self.inline_buf[..self.wire_len],
+        }
+    }
+
+    #[inline]
+    fn buf_ref(&self) -> &[u8] {
+        match self.jumbo_buf {
+            Some(ref v) => &v[..self.wire_len],
+            None => &self.inline_buf[..self.wire_len],
+        }
+    }
+
+    fn populate_static_headers(&mut self) {
+        let inner_len = self.inner_len;
+        let udp_len = inner_len - IPV4_HEADER_LEN;
+        let peer_dl_teid = self.peer_dl_teid;
+        let dscp = self.dscp;
+        let src_ip = self.src_ip;
+        let dst_ip = self.dst_ip;
+        let src_port = self.src_port;
+        let dst_port = self.dst_port;
+        let flow_id = self.flow_id;
+
+        let buf = self.buf_mut();
+
+        // 0..8: GTPv1-U Mandatory Header (Flags = 0x30, Type = G-PDU)
+        buf[0] = 0x30;
+        buf[1] = GtpuMessageType::GPdu.as_u8();
+        buf[2..4].copy_from_slice(&(inner_len as u16).to_be_bytes());
+        buf[4..8].copy_from_slice(&peer_dl_teid.value().to_be_bytes());
+
+        // 8..28: Inner IPv4 Header (ip_id = 0, checksum = 0 for base sum calculation)
+        let ip = &mut buf[GTPU_MANDATORY_HEADER_LEN..GTPU_MANDATORY_HEADER_LEN + IPV4_HEADER_LEN];
+        ip[0] = 0x45;
+        ip[1] = (dscp & 0x3F) << 2;
+        ip[2..4].copy_from_slice(&(inner_len as u16).to_be_bytes());
+        ip[4..6].copy_from_slice(&0u16.to_be_bytes());
+        ip[6..8].copy_from_slice(&0u16.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = IP_PROTO_UDP;
+        ip[10..12].copy_from_slice(&0u16.to_be_bytes());
+        ip[12..16].copy_from_slice(&src_ip.octets());
+        ip[16..20].copy_from_slice(&dst_ip.octets());
+        let ip_base_sum = fold_ones_complement(internet_checksum_sum(ip));
+
+        // 28..36: Inner UDP Header
+        let udp_start = GTPU_MANDATORY_HEADER_LEN + IPV4_HEADER_LEN;
+        buf[udp_start..udp_start + 2].copy_from_slice(&src_port.to_be_bytes());
+        buf[udp_start + 2..udp_start + 4].copy_from_slice(&dst_port.to_be_bytes());
+        buf[udp_start + 4..udp_start + 6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        buf[udp_start + 6..udp_start + 8].copy_from_slice(&0u16.to_be_bytes());
+
+        // 36..44: Static MMET magic + flow_id
+        let mmet_start = udp_start + UDP_HEADER_LEN;
+        buf[mmet_start..mmet_start + 4].copy_from_slice(&MMET_MAGIC.to_be_bytes());
+        buf[mmet_start + 4..mmet_start + 8].copy_from_slice(&flow_id.to_be_bytes());
+        buf[mmet_start + 8..mmet_start + MMET_HEADER_LEN].fill(0);
+
+        // Precompute UDP base sum over pseudo-header + UDP header + static MMET + payload tail
+        let tail = &buf[mmet_start + MMET_HEADER_LEN..];
+        let udp_base_sum =
+            udp_ipv4_mmet_base_sum(src_ip, dst_ip, src_port, dst_port, flow_id, tail);
+
+        self.ip_base_sum = ip_base_sum;
+        self.udp_base_sum = udp_base_sum;
+    }
+
+    /// Updates tunnel-derived fields (`peer_dl_teid`, `dst_ip`, `dscp`) after an atomic
+    /// EN-DC MeNB <-> SgNB switch or handover.
+    ///
+    /// When only `peer_dl_teid` changes (the common EN-DC/X2 switch case), this patches 4
+    /// bytes in O(1) without recomputing payload checksums.
+    #[inline]
+    pub fn update_tunnel_fields(&mut self, peer_dl_teid: Teid, dst_ip: Ipv4Addr, dscp: u8) {
+        if self.dst_ip != dst_ip || self.dscp != dscp {
+            self.peer_dl_teid = peer_dl_teid;
+            self.dst_ip = dst_ip;
+            self.dscp = dscp;
+            self.populate_static_headers();
+        } else if self.peer_dl_teid != peer_dl_teid {
+            self.peer_dl_teid = peer_dl_teid;
+            let buf = self.buf_mut();
+            buf[4..8].copy_from_slice(&peer_dl_teid.value().to_be_bytes());
+        }
+    }
+
+    /// Stamps `ip_id`, `seq_no`, `tx_timestamp_ns`, and O(1) incremental IPv4 + UDP checksums
+    /// into the pre-allocated frame buffer and returns the ready-to-send GTP-U wire slice.
+    #[inline]
+    pub fn stamp_and_finalize(&mut self, ip_id: u16, seq_no: u64, tx_timestamp_ns: u64) -> &[u8] {
+        // O(1) IPv4 header checksum
+        let mut ip_sum = self.ip_base_sum + (ip_id as u32);
+        ip_sum = (ip_sum & 0xFFFF) + (ip_sum >> 16);
+        let ip_csum = !(ip_sum as u16);
+
+        // O(1) UDP checksum
+        let udp_csum = udp_ipv4_checksum_incremental(self.udp_base_sum, seq_no, tx_timestamp_ns);
+
+        let buf = self.buf_mut();
+        // Patch IPv4 identification (offset 8 + 4 = 12..14) and checksum (8 + 10 = 18..20)
+        buf[12..14].copy_from_slice(&ip_id.to_be_bytes());
+        buf[18..20].copy_from_slice(&ip_csum.to_be_bytes());
+        // Patch UDP checksum (offset 8 + 20 + 6 = 34..36)
+        buf[34..36].copy_from_slice(&udp_csum.to_be_bytes());
+        // Patch MMET seq_no (offset 8 + 20 + 8 + 8 = 44..52) and tx_timestamp_ns (52..60)
+        buf[44..52].copy_from_slice(&seq_no.to_be_bytes());
+        buf[52..60].copy_from_slice(&tx_timestamp_ns.to_be_bytes());
+
+        self.buf_ref()
+    }
+
+    /// Returns the inner IPv4 packet length in bytes.
+    #[inline]
+    pub const fn inner_len(&self) -> usize {
+        self.inner_len
+    }
+
+    /// Returns the total GTP-U wire datagram length in bytes (`8 + inner_len`).
+    #[inline]
+    pub const fn wire_len(&self) -> usize {
+        self.wire_len
+    }
+
+    /// Overwrites the payload tail bytes (`payload[24..]`) and refreshes the precomputed
+    /// UDP base checksum. Primarily useful for custom payload patterns or tests.
+    pub fn set_payload_tail(&mut self, tail: &[u8]) -> Result<(), GtpuError> {
+        let expected_tail_len = self.inner_len - IPV4_HEADER_LEN - UDP_HEADER_LEN - MMET_HEADER_LEN;
+        if tail.len() != expected_tail_len {
+            return Err(GtpuError::InvalidInnerPacket {
+                reason: format!(
+                    "payload tail length {} does not match template tail length {expected_tail_len}",
+                    tail.len()
+                ),
+            });
+        }
+        let tail_start = GTPU_MANDATORY_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN + MMET_HEADER_LEN;
+        self.buf_mut()[tail_start..].copy_from_slice(tail);
+        self.udp_base_sum = udp_ipv4_mmet_base_sum(
+            self.src_ip,
+            self.dst_ip,
+            self.src_port,
+            self.dst_port,
+            self.flow_id,
+            tail,
+        );
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1542,5 +1866,158 @@ mod tests {
             ]),
             Err(GtpuError::InvalidExtensionHeader { ext_type: 0xc0, .. })
         ));
+    }
+
+    #[test]
+    fn incremental_udp_checksum_matches_full_rfc768_across_random_payloads() {
+        // Deterministic xorshift64* PRNG for reproducible exhaustive random payload tests.
+        let mut seed: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+        let mut next_u64 = || {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            seed.wrapping_mul(0x2545_F491_4F6C_DD1Du64)
+        };
+
+        let payload_sizes = [
+            24usize, 25, 26, 31, 32, 63, 64, 127, 128, 511, 1359, 1360, 1361, 1400, 1472, 2400,
+        ];
+
+        for &payload_size in &payload_sizes {
+            let src_ip = Ipv4Addr::new(
+                10,
+                (next_u64() & 0xFF) as u8,
+                (next_u64() & 0xFF) as u8,
+                (next_u64() & 0xFF) as u8,
+            );
+            let dst_ip = Ipv4Addr::new(
+                10,
+                45,
+                (next_u64() & 0xFF) as u8,
+                (next_u64() & 0xFF) as u8,
+            );
+            let dscp = (next_u64() & 0x3F) as u8;
+            let src_port = (next_u64() & 0xFFFF) as u16;
+            let dst_port = (next_u64() & 0xFFFF) as u16;
+            let flow_id = (next_u64() & 0xFFFF_FFFF) as u32;
+            let teid = Teid(((next_u64() & 0xFFFF_FFFF) as u32).max(1));
+
+            let mut tpl = UdpMmetPacketTemplate::new(
+                teid,
+                src_ip,
+                dst_ip,
+                dscp,
+                src_port,
+                dst_port,
+                flow_id,
+                payload_size,
+            )
+            .expect("create UdpMmetPacketTemplate");
+
+            // Fill tail with random bytes to test arbitrary payload content (even & odd lengths).
+            let tail_len = payload_size - MMET_HEADER_LEN;
+            let mut tail = vec![0u8; tail_len];
+            for b in &mut tail {
+                *b = (next_u64() & 0xFF) as u8;
+            }
+            tpl.set_payload_tail(&tail).expect("set random tail");
+
+            let test_cases = [
+                (0u16, 0u64, 0u64),
+                (1u16, 1u64, 1u64),
+                (0xFFFFu16, u64::MAX, u64::MAX),
+                (0x8000u16, 0xFFFF_0000_FFFF_0000u64, 0x0000_FFFF_0000_FFFFu64),
+                (
+                    (next_u64() & 0xFFFF) as u16,
+                    next_u64(),
+                    next_u64(),
+                ),
+                (
+                    (next_u64() & 0xFFFF) as u16,
+                    next_u64(),
+                    next_u64(),
+                ),
+            ];
+
+            let mut full_payload = vec![0u8; payload_size];
+            full_payload[MMET_HEADER_LEN..].copy_from_slice(&tail);
+            let mut ref_wire = vec![0u8; tpl.wire_len()];
+
+            for (ip_id, seq_no, ts_ns) in test_cases {
+                let fast_wire = tpl.stamp_and_finalize(ip_id, seq_no, ts_ns);
+
+                // Build reference frame with full RFC 791 + RFC 768 checksum scan.
+                MmetProbeHeader::new(flow_id, seq_no, ts_ns)
+                    .encode_into(&mut full_payload)
+                    .expect("encode MMET");
+                let inner_len = write_ipv4_udp_packet_into(
+                    src_ip,
+                    dst_ip,
+                    dscp,
+                    ip_id,
+                    src_port,
+                    dst_port,
+                    &full_payload,
+                    &mut ref_wire[GTPU_MANDATORY_HEADER_LEN..],
+                )
+                .expect("write ref ipv4+udp");
+                write_g_pdu_header(teid, inner_len, &mut ref_wire[..GTPU_MANDATORY_HEADER_LEN])
+                    .expect("write ref gtpu");
+
+                assert_eq!(
+                    fast_wire,
+                    ref_wire.as_slice(),
+                    "fast template mismatch for payload_size={payload_size}, ip_id={ip_id}, seq={seq_no}, ts={ts_ns}"
+                );
+                assert!(verify_internet_checksum(
+                    &fast_wire[GTPU_MANDATORY_HEADER_LEN..GTPU_MANDATORY_HEADER_LEN + IPV4_HEADER_LEN]
+                ));
+                let udp_slice = &fast_wire[GTPU_MANDATORY_HEADER_LEN + IPV4_HEADER_LEN..];
+                let expected_udp_csum = udp_ipv4_checksum(src_ip, dst_ip, udp_slice);
+                let actual_udp_csum = u16::from_be_bytes([udp_slice[6], udp_slice[7]]);
+                assert_eq!(actual_udp_csum, expected_udp_csum);
+            }
+
+            // Verify live EN-DC tunnel field update (TEID-only and dst_ip+dscp change).
+            let new_teid = Teid(0x5566_7788);
+            let new_dst = Ipv4Addr::new(10, 45, 9, 9);
+            tpl.update_tunnel_fields(new_teid, dst_ip, dscp);
+            let after_teid = tpl.stamp_and_finalize(7, 42, 9999);
+            assert_eq!(&after_teid[4..8], &new_teid.value().to_be_bytes());
+            assert!(verify_internet_checksum(
+                &after_teid[GTPU_MANDATORY_HEADER_LEN..GTPU_MANDATORY_HEADER_LEN + IPV4_HEADER_LEN]
+            ));
+
+            tpl.update_tunnel_fields(new_teid, new_dst, 46);
+            let after_full = tpl.stamp_and_finalize(8, 43, 12345);
+            let parsed =
+                parse_ipv4_udp_packet(&after_full[GTPU_MANDATORY_HEADER_LEN..]).expect("parse udp");
+            assert_eq!(parsed.ipv4.dst_ip, new_dst);
+            assert_eq!(parsed.ipv4.dscp, 46);
+            let udp_slice = &after_full[GTPU_MANDATORY_HEADER_LEN + IPV4_HEADER_LEN..];
+            assert_eq!(
+                parsed.checksum,
+                udp_ipv4_checksum(src_ip, new_dst, udp_slice)
+            );
+        }
+    }
+
+    #[test]
+    fn rfc1624_checksum_update_u16_matches_full_recompute() {
+        let mut hdr = [
+            0x45, 0x00, 0x00, 0x3c, 0x1c, 0x46, 0x40, 0x00, 0x40, 0x06, 0x00, 0x00, 0xac, 0x10,
+            0x0a, 0x63, 0xac, 0x10, 0x0a, 0x0c,
+        ];
+        let mut csum = ipv4_header_checksum(&hdr);
+        hdr[10..12].copy_from_slice(&csum.to_be_bytes());
+
+        for new_id in [0u16, 1, 0x1c47, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF] {
+            let old_id = u16::from_be_bytes([hdr[4], hdr[5]]);
+            csum = checksum_update_u16(csum, old_id, new_id);
+            hdr[4..6].copy_from_slice(&new_id.to_be_bytes());
+            let expected = ipv4_header_checksum(&hdr);
+            assert_eq!(csum, expected, "RFC 1624 update mismatch for new_id={new_id:#06x}");
+            hdr[10..12].copy_from_slice(&csum.to_be_bytes());
+        }
     }
 }

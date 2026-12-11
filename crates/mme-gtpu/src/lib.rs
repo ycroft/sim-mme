@@ -8,26 +8,30 @@
 
 pub mod engine;
 pub mod error;
+pub mod pacer;
 pub mod packet;
 pub mod tunnel;
 
 pub use engine::{
     ErrorIndicationEvent, FlowStatsSnapshot, GtpuPcapMirrorFn, GtpuUserPlane, RateMode,
-    TrafficFlowConfig, TrafficProtocol, UplinkPacket, MAX_FLOW_PAYLOAD_SIZE,
+    TrafficFlowConfig, TrafficProtocol, UplinkPacket, HIGH_RATE_THRESHOLD_BPS,
+    MAX_FLOW_PAYLOAD_SIZE, MAX_TX_WORKERS,
 };
 pub use error::GtpuError;
+pub use pacer::{PacerAction, RatePacer, TimerResolutionGuard};
 pub use packet::{
     build_ipv4_icmp_echo_reply, build_ipv4_icmp_echo_request, build_ipv4_udp_packet,
-    encode_g_pdu_into, finalize_checksum, icmp_checksum, internet_checksum_sum,
-    ipv4_header_checksum, parse_ipv4_header, parse_ipv4_icmp_echo, parse_ipv4_udp_packet,
-    udp_ipv4_checksum, verify_internet_checksum, write_g_pdu_header, write_ipv4_icmp_echo_into,
-    write_ipv4_udp_packet_into, EchoResponseData, ErrorIndicationData, GtpuExtensionHeader,
-    GtpuHeader, GtpuMessageType, GtpuPacket, MmetProbeHeader, ParsedIcmpEcho, ParsedIpv4Header,
-    ParsedUdpPacket, EXT_NO_MORE, EXT_PDCP_PDU_NUMBER, EXT_PDU_SESSION_CONTAINER, EXT_UDP_PORT,
-    GTPU_MANDATORY_HEADER_LEN, GTPU_OPTIONAL_HEADER_LEN, GTPU_PORT, GTPU_VERSION,
-    ICMP_ECHO_HEADER_LEN, ICMP_TYPE_ECHO_REPLY, ICMP_TYPE_ECHO_REQUEST, IE_PEER_ADDRESS,
-    IE_PRIVATE_EXTENSION, IE_RECOVERY, IE_TEID_DATA_I, IPV4_HEADER_LEN, IP_PROTO_ICMP,
-    IP_PROTO_UDP, MMET_HEADER_LEN, MMET_MAGIC, UDP_HEADER_LEN,
+    checksum_update_u16, encode_g_pdu_into, finalize_checksum, icmp_checksum,
+    internet_checksum_sum, ipv4_header_checksum, parse_ipv4_header, parse_ipv4_icmp_echo,
+    parse_ipv4_udp_packet, sum_u64_be_words, udp_ipv4_checksum, udp_ipv4_checksum_incremental,
+    udp_ipv4_mmet_base_sum, verify_internet_checksum, write_g_pdu_header,
+    write_ipv4_icmp_echo_into, write_ipv4_udp_packet_into, EchoResponseData, ErrorIndicationData,
+    GtpuExtensionHeader, GtpuHeader, GtpuMessageType, GtpuPacket, MmetProbeHeader, ParsedIcmpEcho,
+    ParsedIpv4Header, ParsedUdpPacket, UdpMmetPacketTemplate, EXT_NO_MORE, EXT_PDCP_PDU_NUMBER,
+    EXT_PDU_SESSION_CONTAINER, EXT_UDP_PORT, GTPU_MANDATORY_HEADER_LEN, GTPU_OPTIONAL_HEADER_LEN,
+    GTPU_PORT, GTPU_VERSION, ICMP_ECHO_HEADER_LEN, ICMP_TYPE_ECHO_REPLY, ICMP_TYPE_ECHO_REQUEST,
+    IE_PEER_ADDRESS, IE_PRIVATE_EXTENSION, IE_RECOVERY, IE_TEID_DATA_I, INLINE_PACKET_BUF_CAP,
+    IPV4_HEADER_LEN, IP_PROTO_ICMP, IP_PROTO_UDP, MMET_HEADER_LEN, MMET_MAGIC, UDP_HEADER_LEN,
 };
 pub use tunnel::{
     qci_to_default_dscp, TunnelCounters, TunnelCountersSnapshot, TunnelEntry, TunnelTable,

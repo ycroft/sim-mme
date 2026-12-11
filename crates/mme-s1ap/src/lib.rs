@@ -18,25 +18,41 @@ pub use aper::{AperReader, AperWriter};
 pub use constants::{Criticality, PduChoice, ProcedureCode, ProtocolIeId};
 pub use error::S1apError;
 pub use ies::{
-    Cause, CauseMisc, CauseNas, CauseProtocol, CauseRadioNetwork, CauseTransport, CnDomain,
-    CriticalityDiagnostics, CriticalityDiagnosticsIeItem, ERabItem, ERabLevelQosParameters,
-    ERabModifyItemBearerModConf, ERabSetupItemCtxtSuRes, ERabToBeModifiedItemBearerModInd,
-    ERabToBeSetupItemCtxtSuReq, ERabToBeSwitchedDlItem, ERabToBeSwitchedUlItem,
-    E_RabLevelQosParameters, EnbId, EutranCgi, ForbiddenInterRats, ForbiddenLaItem,
-    ForbiddenTaItem, GbrQosInfo, GlobalEnbId, GtpTeid, Gummei, HandoverRestrictionList, IeValue,
-    NasPdu, NrUeSecurityCapabilities, PagingDrx, PlmnId, ProtocolIeField, ResetType,
-    RrcEstablishmentCause, STmsi, S1apIe, SecurityContext, SecurityKey, ServedGummeiItem,
-    SupportedTaItem, Tai, TimeToWait, TransportLayerAddress, TriggeringMessage, TypeOfError,
-    UeAggregateMaximumBitrate, UeAssociatedLogicalS1ConnectionItem, UeIdentityIndexValue,
-    UePagingId, UeS1apIdPair, UeS1apIds, UeSecurityCapabilities,
+    BearersSubjectToStatusTransferItem, Cause, CauseMisc, CauseNas, CauseProtocol,
+    CauseRadioNetwork, CauseTransport, CellSize, Cgi, CnDomain, CountValue, CriticalityDiagnostics,
+    CriticalityDiagnosticsIeItem, ERabAdmittedItem, ERabDataForwardingItem,
+    ERabFailedToSetupItemHoReqAck, ERabItem, ERabLevelQosParameters, ERabModifyItemBearerModConf,
+    ERabModifyItemBearerModRes, ERabReleaseItemBearerRelComp, ERabSetupItemBearerSuRes,
+    ERabSetupItemCtxtSuRes, ERabToBeModifiedItemBearerModInd, ERabToBeModifiedItemBearerModReq,
+    ERabToBeSetupItemBearerSuReq, ERabToBeSetupItemCtxtSuReq, ERabToBeSetupItemHoReq,
+    ERabToBeSwitchedDlItem, ERabToBeSwitchedUlItem, ERabUsageReportItem, E_RabLevelQosParameters,
+    EnbId, EnbStatusTransferTransparentContainer, EutranCgi, ForbiddenInterRats, ForbiddenLaItem,
+    ForbiddenTaItem, GbrQosInfo, GlobalEnbId, GtpTeid, Gummei, HandoverFlag,
+    HandoverRestrictionList, HandoverType, IeValue, LastVisitedEutranCellInfo, NasPdu,
+    NrUeSecurityCapabilities, OverloadAction, OverloadResponse, PagingDrx, PlmnId,
+    ProtocolIeField, ResetType, RrcEstablishmentCause, STmsi, S1apIe,
+    SecondaryRatDataUsageReportItem, SecondaryRatType, SecurityContext, SecurityKey,
+    ServedGummeiItem, SourceEnbToTargetEnbTransparentContainer, SupportedTaItem, Tai,
+    TargetEnbId, TargetEnbToSourceEnbTransparentContainer, TargetId, TargetRncId, TimeToWait,
+    TransportLayerAddress, TriggeringMessage, TypeOfError, UeAggregateMaximumBitrate,
+    UeAssociatedLogicalS1ConnectionItem, UeIdentityIndexValue, UePagingId, UeS1apIdPair,
+    UeS1apIds, UeSecurityCapabilities,
 };
 pub use pdu::{
-    DownlinkNasTransport, ERabModificationConfirm, ERabModificationIndication, ErrorIndication,
+    DownlinkNasTransport, ERabModificationConfirm, ERabModificationIndication, ERabModifyRequest,
+    ERabModifyResponse, ERabReleaseCommand, ERabReleaseIndication, ERabReleaseResponse,
+    ERabSetupRequest, ERabSetupResponse, EnbConfigurationUpdate, EnbConfigurationUpdateAcknowledge,
+    EnbConfigurationUpdateFailure, EnbStatusTransfer, ErrorIndication, HandoverCancel,
+    HandoverCancelAcknowledge, HandoverCommand, HandoverFailure, HandoverNotify,
+    HandoverPreparationFailure, HandoverRequest, HandoverRequestAcknowledge, HandoverRequired,
     InitialContextSetupFailure, InitialContextSetupRequest, InitialContextSetupResponse,
-    InitialUeMessage, Paging, PathSwitchRequest, PathSwitchRequestAcknowledge, Reset,
-    ResetAcknowledge, S1SetupFailure, S1SetupRequest, S1SetupResponse, S1apMessage, S1apPdu,
-    UeCapabilityInfoIndication, UeContextReleaseCommand, UeContextReleaseComplete,
-    UeContextReleaseRequest, UplinkNasTransport,
+    InitialUeMessage, MmeConfigurationUpdate, MmeConfigurationUpdateAcknowledge,
+    MmeConfigurationUpdateFailure, MmeStatusTransfer, NasNonDeliveryIndication, OverloadStart,
+    OverloadStop, Paging, PathSwitchRequest, PathSwitchRequestAcknowledge, Reset, ResetAcknowledge,
+    S1SetupFailure, S1SetupRequest, S1SetupResponse, S1apMessage, S1apPdu,
+    SecondaryRatDataUsageReport, UeCapabilityInfoIndication, UeContextModificationFailure,
+    UeContextModificationRequest, UeContextModificationResponse, UeContextReleaseCommand,
+    UeContextReleaseComplete, UeContextReleaseRequest, UplinkNasTransport,
 };
 
 /// Crate name identifier.
@@ -47,7 +63,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Returns a human-readable health marker for workspace diagnostics.
 pub fn health_status() -> &'static str {
-    "mme-s1ap: APER codec & TS 36.413 R15/R16 PDU/IE ready (M1)"
+    "mme-s1ap: APER codec & full TS 36.413 R15/R16 PDU/IE suite ready (M2/M3)"
 }
 
 #[cfg(test)]

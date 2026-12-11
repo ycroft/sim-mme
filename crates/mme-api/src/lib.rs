@@ -11,9 +11,12 @@ pub mod ws;
 pub use error::{ApiError, ApiResponse, ApiResult};
 pub use metrics::{render_prometheus_metrics, PROMETHEUS_CONTENT_TYPE};
 pub use routes::{
-    build_router, AppState, DetachUeRequest, HealthResponse, PatchFaultRequest,
-    ReleaseContextRequest, StartPcapSessionRequest, StartTrafficFlowRequest,
-    StartTrafficFlowResponse, SubscriberUpsertRequest, UpdateSecurityRequest,
+    build_router, AppState, CreateDedicatedBearerRequest, DedicatedBearerResponse,
+    DetachUeRequest, DisconnectEnbRequest, HealthResponse, ModifyBearerRequest,
+    ModifyUeContextRequest, OverloadEnbRequest, PatchFaultRequest, ReleaseContextRequest,
+    StartPcapSessionRequest, StartTrafficFlowRequest, StartTrafficFlowResponse,
+    SubscriberUpsertRequest, UpdateSecurityRequest, UpdateTrafficFlowRequest,
+    UpdateTrafficFlowResponse,
 };
 pub use server::{serve_api, spawn_api_server};
 pub use ws::WsEventsQuery;

@@ -60,6 +60,12 @@ impl TunnelCounters {
         self.dl_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// Records a batch of downlink G-PDU transmissions with a single atomic update per counter.
+    pub fn record_dl_batch(&self, packets: u64, bytes: u64) {
+        self.dl_packets.fetch_add(packets, Ordering::Relaxed);
+        self.dl_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
     /// Records `count` emitted `GTP-U End Marker` packets.
     pub fn record_end_markers(&self, count: u64) {
         self.end_markers_sent.fetch_add(count, Ordering::Relaxed);
@@ -441,14 +447,17 @@ mod tests {
 
         // Concurrent readers observe strictly non-decreasing active_generation while writer performs EN-DC switches.
         let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(std::sync::Barrier::new(5));
         let mut readers = Vec::new();
         for _ in 0..4 {
             let t = Arc::clone(&table);
             let s = Arc::clone(&stop);
+            let b = Arc::clone(&ready);
             readers.push(thread::spawn(move || {
                 let mut last_gen = 0u64;
                 let mut reads = 0u64;
-                while !s.load(Ordering::Relaxed) {
+                b.wait();
+                while !s.load(Ordering::Relaxed) || reads == 0 {
                     if let Some(snap) = t.lookup_by_ul_teid(ul_teid.value()) {
                         assert!(
                             snap.active_generation >= last_gen,
@@ -463,6 +472,7 @@ mod tests {
                 assert!(reads > 0);
             }));
         }
+        ready.wait();
 
         let switches = 200u32;
         for i in 1..=switches {

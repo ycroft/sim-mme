@@ -15,8 +15,14 @@ pub mod udp;
 
 pub use error::TransportError;
 pub use sctp::carrier::{
-    strip_ipv4_header, IpPacketCarrier, MemoryCarrier, MemoryHub, NpcapCarrier, NpcapCarrierConfig,
+    list_npcap_adapters, npcap_version, strip_ipv4_header, windows_icmp_firewall_hint,
+    IpPacketCarrier, MemoryCarrier, MemoryHub, NpcapAdapterInfo, NpcapCarrier, NpcapCarrierConfig,
     PacketAction, PacketFilter, RawSocketCarrier, TransportBackend, UdpEncapCarrier,
+};
+pub use sctp::l2::{
+    build_ipv4_sctp_frame, build_npcap_bpf_filter, ipv4_header_checksum, parse_ipv4_sctp_frame,
+    verify_ipv4_checksum, ArpEngine, ArpPacket, EthernetHeader, L2FrameProcessor, L2RxAction,
+    MacAddr, VlanTag, DEFAULT_VIRTUAL_MAC,
 };
 pub use sctp::packet::{
     compute_crc32c, ErrorCause, GapAckBlock, SctpChunk, SctpPacket, TlvParam,
@@ -28,8 +34,11 @@ pub use sctp::{
     SctpAssociation, SctpListener, SctpMessage, S1AP_PORT, S1AP_PPID, SCTP_IP_PROTOCOL,
     SCTP_UDP_ENCAP_PORT,
 };
+#[cfg(target_os = "windows")]
+pub use tun::{WintunDevice, WINTUN_RING_CAPACITY};
 pub use tun::{
-    MemoryTunDevice, PlatformTunBackend, TunConfig, TunDevice, DEFAULT_TUN_MTU, MIN_TUN_MTU,
+    tun_interface_ipv4, MemoryTunDevice, PlatformTunBackend, TunConfig, TunDevice, DEFAULT_TUN_MTU,
+    MIN_TUN_MTU,
 };
 pub use udp::{bind_gtpu_udp_socket, DEFAULT_GTPU_SOCKET_BUF_SIZE, GTPU_PORT};
 

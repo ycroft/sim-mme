@@ -11,6 +11,7 @@
 //!   `wintun.dll` dynamic loader probe without unsafe crashes when the DLL is absent).
 
 use std::fmt;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -53,6 +54,18 @@ pub const LINUX_TUN_FLAGS: u16 = IFF_TUN | IFF_NO_PI;
 /// Windows Wintun dynamic library filename.
 #[cfg(target_os = "windows")]
 pub const WINTUN_DLL_NAME: &str = "wintun.dll";
+
+/// Computes the host IPv4 address assigned to the virtual NIC interface for a given CIDR subnet.
+///
+/// For standard subnets (`prefix_len < 31`, e.g., `10.45.0.0/16`), selects the first usable
+/// host address (`10.45.0.1`). For `/31` and `/32`, returns the CIDR address directly.
+pub fn tun_interface_ipv4(cidr: Ipv4Cidr) -> Ipv4Addr {
+    if cidr.prefix_len() < 31 {
+        Ipv4Addr::from(u32::from(cidr.network()).saturating_add(1))
+    } else {
+        cidr.network()
+    }
+}
 
 /// Configuration for a Layer-3 virtual NIC (`TUN` / `Wintun` / in-memory pair).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,15 +400,8 @@ impl PlatformTunBackend {
 
         #[cfg(target_os = "windows")]
         {
-            Err(TransportError::UnsupportedBackend {
-                backend: Self::backend_name().to_string(),
-                reason: format!(
-                    "Windows Wintun library found at '{}', but creating adapter '{}' ({}) requires Administrator privileges and runtime Wintun session binding; use MemoryTunDevice for unprivileged testing",
-                    resolved.display(),
-                    self.config.name,
-                    self.config.ipv4_cidr
-                ),
-            })
+            let dev = WintunDevice::open(self.config.clone(), &resolved)?;
+            Ok(Box::new(dev))
         }
 
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -457,6 +463,437 @@ fn probe_windows_dll(dll: &std::path::Path) -> Option<PathBuf> {
 
     None
 }
+
+// ============================================================================
+// Real Windows Wintun Virtual NIC Backend (Dynamic `wintun.dll` + IP Helper)
+// ============================================================================
+
+#[cfg(target_os = "windows")]
+mod wintun_win {
+    use super::*;
+
+    use std::ffi::c_void;
+    use std::path::Path;
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use libloading::Library;
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_ACCESS_DENIED, ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS,
+        ERROR_OBJECT_ALREADY_EXISTS, HANDLE, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        CreateUnicastIpAddressEntry, InitializeUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    use windows_sys::Win32::Networking::WinSock::{IpDadStatePreferred, AF_INET};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    /// Default Wintun session ring capacity (4 MiB; must be power-of-2 in `128 KiB..=64 MiB`).
+    pub const WINTUN_RING_CAPACITY: u32 = 0x0040_0000;
+
+    /// Wait slice for `WaitForSingleObject` on the Wintun read event so shutdown stays responsive.
+    const WINTUN_READ_WAIT_MS: u32 = 100;
+
+    /// Tunnel type string registered with Windows NDIS for Wintun adapters.
+    const WINTUN_TUNNEL_TYPE: &str = "MME-Simulator";
+
+    type WintunAdapterHandle = *mut c_void;
+    type WintunSessionHandle = *mut c_void;
+
+    type FnWintunCreateAdapter = unsafe extern "system" fn(
+        name: *const u16,
+        tunnel_type: *const u16,
+        requested_guid: *const GUID,
+    ) -> WintunAdapterHandle;
+    type FnWintunCloseAdapter = unsafe extern "system" fn(adapter: WintunAdapterHandle);
+    type FnWintunStartSession = unsafe extern "system" fn(
+        adapter: WintunAdapterHandle,
+        capacity: u32,
+    ) -> WintunSessionHandle;
+    type FnWintunEndSession = unsafe extern "system" fn(session: WintunSessionHandle);
+    type FnWintunGetReadWaitEvent =
+        unsafe extern "system" fn(session: WintunSessionHandle) -> HANDLE;
+    type FnWintunReceivePacket = unsafe extern "system" fn(
+        session: WintunSessionHandle,
+        packet_size: *mut u32,
+    ) -> *mut u8;
+    type FnWintunReleaseReceivePacket =
+        unsafe extern "system" fn(session: WintunSessionHandle, packet: *const u8);
+    type FnWintunAllocateSendPacket =
+        unsafe extern "system" fn(session: WintunSessionHandle, packet_size: u32) -> *mut u8;
+    type FnWintunSendPacket =
+        unsafe extern "system" fn(session: WintunSessionHandle, packet: *const u8);
+    type FnWintunGetAdapterLUID =
+        unsafe extern "system" fn(adapter: WintunAdapterHandle, luid: *mut NET_LUID_LH);
+
+    struct WintunApi {
+        create_adapter: FnWintunCreateAdapter,
+        close_adapter: FnWintunCloseAdapter,
+        start_session: FnWintunStartSession,
+        end_session: FnWintunEndSession,
+        get_read_wait_event: FnWintunGetReadWaitEvent,
+        receive_packet: FnWintunReceivePacket,
+        release_receive_packet: FnWintunReleaseReceivePacket,
+        allocate_send_packet: FnWintunAllocateSendPacket,
+        send_packet: FnWintunSendPacket,
+        get_adapter_luid: FnWintunGetAdapterLUID,
+        _lib: Library,
+    }
+
+    // SAFETY: `WintunApi` holds immutable resolved function pointers and an owned `Library`.
+    unsafe impl Send for WintunApi {}
+    unsafe impl Sync for WintunApi {}
+
+    impl WintunApi {
+        fn load(dll_path: &Path) -> Result<Self, TransportError> {
+            // SAFETY: Dynamically loads the caller-probed `wintun.dll`.
+            let lib = unsafe { Library::new(dll_path) }.map_err(|err| {
+                TransportError::UnsupportedBackend {
+                    backend: "wintun".to_string(),
+                    reason: format!(
+                        "failed to load Wintun DLL '{}': {err}; ensure a matching x64 wintun.dll is installed",
+                        dll_path.display()
+                    ),
+                }
+            })?;
+
+            // SAFETY: Resolves official Wintun C API symbols (`wintun.h`) while keeping `_lib`
+            // alive inside `WintunApi` for the full lifetime of all function pointers.
+            unsafe {
+                let create_adapter: FnWintunCreateAdapter =
+                    *load_wintun_sym(&lib, b"WintunCreateAdapter\0")?;
+                let close_adapter: FnWintunCloseAdapter =
+                    *load_wintun_sym(&lib, b"WintunCloseAdapter\0")?;
+                let start_session: FnWintunStartSession =
+                    *load_wintun_sym(&lib, b"WintunStartSession\0")?;
+                let end_session: FnWintunEndSession =
+                    *load_wintun_sym(&lib, b"WintunEndSession\0")?;
+                let get_read_wait_event: FnWintunGetReadWaitEvent =
+                    *load_wintun_sym(&lib, b"WintunGetReadWaitEvent\0")?;
+                let receive_packet: FnWintunReceivePacket =
+                    *load_wintun_sym(&lib, b"WintunReceivePacket\0")?;
+                let release_receive_packet: FnWintunReleaseReceivePacket =
+                    *load_wintun_sym(&lib, b"WintunReleaseReceivePacket\0")?;
+                let allocate_send_packet: FnWintunAllocateSendPacket =
+                    *load_wintun_sym(&lib, b"WintunAllocateSendPacket\0")?;
+                let send_packet: FnWintunSendPacket =
+                    *load_wintun_sym(&lib, b"WintunSendPacket\0")?;
+                let get_adapter_luid: FnWintunGetAdapterLUID =
+                    *load_wintun_sym(&lib, b"WintunGetAdapterLUID\0")?;
+
+                Ok(Self {
+                    create_adapter,
+                    close_adapter,
+                    start_session,
+                    end_session,
+                    get_read_wait_event,
+                    receive_packet,
+                    release_receive_packet,
+                    allocate_send_packet,
+                    send_packet,
+                    get_adapter_luid,
+                    _lib: lib,
+                })
+            }
+        }
+    }
+
+    unsafe fn load_wintun_sym<'a, T>(
+        lib: &'a Library,
+        name: &[u8],
+    ) -> Result<libloading::Symbol<'a, T>, TransportError> {
+        lib.get::<T>(name).map_err(|err| TransportError::UnsupportedBackend {
+            backend: "wintun".to_string(),
+            reason: format!(
+                "missing Wintun export '{}' in wintun.dll: {err}",
+                String::from_utf8_lossy(name).trim_end_matches('\0')
+            ),
+        })
+    }
+
+    fn to_utf16_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn configure_adapter_ipv4(
+        luid: NET_LUID_LH,
+        ip: Ipv4Addr,
+        prefix_len: u8,
+    ) -> Result<(), TransportError> {
+        // SAFETY: `MIB_UNICASTIPADDRESS_ROW` is a plain C POD struct initialized by
+        // `InitializeUnicastIpAddressEntry` before setting fields.
+        let mut row: MIB_UNICASTIPADDRESS_ROW = unsafe { std::mem::zeroed() };
+        unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+
+        row.InterfaceLuid = luid;
+        row.Address.Ipv4.sin_family = AF_INET;
+        row.Address.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
+        row.OnLinkPrefixLength = prefix_len;
+        row.DadState = IpDadStatePreferred;
+
+        // SAFETY: `row` is fully initialized with a valid Wintun interface LUID and IPv4 address.
+        let status = unsafe { CreateUnicastIpAddressEntry(&row) };
+        if status == NO_ERROR || status == ERROR_OBJECT_ALREADY_EXISTS {
+            Ok(())
+        } else if status == ERROR_ACCESS_DENIED {
+            Err(TransportError::UnsupportedBackend {
+                backend: "wintun".to_string(),
+                reason: format!(
+                    "CreateUnicastIpAddressEntry({ip}/{prefix_len}) denied (ERROR_ACCESS_DENIED): Administrator privileges required"
+                ),
+            })
+        } else {
+            Err(TransportError::Io(std::io::Error::from_raw_os_error(
+                status as i32,
+            )))
+        }
+    }
+
+    struct WintunInner {
+        api: WintunApi,
+        adapter: WintunAdapterHandle,
+        session: WintunSessionHandle,
+        read_event: HANDLE,
+        closed: AtomicBool,
+    }
+
+    // SAFETY: Wintun adapter/session handles are thread-safe for concurrent receive/send per
+    // Wintun specification, and `Drop` ends the session and closes the adapter before `_lib` drops.
+    unsafe impl Send for WintunInner {}
+    unsafe impl Sync for WintunInner {}
+
+    impl Drop for WintunInner {
+        fn drop(&mut self) {
+            self.closed.store(true, Ordering::Release);
+            if !self.session.is_null() {
+                // SAFETY: `self.session` was created by `WintunStartSession`.
+                unsafe { (self.api.end_session)(self.session) };
+                self.session = ptr::null_mut();
+            }
+            if !self.adapter.is_null() {
+                // SAFETY: `self.adapter` was created by `WintunCreateAdapter`.
+                unsafe { (self.api.close_adapter)(self.adapter) };
+                self.adapter = ptr::null_mut();
+            }
+        }
+    }
+
+    /// Real Windows Layer-3 virtual NIC backed by dynamically loaded `wintun.dll` and
+    /// Win32 IP Helper API unicast IPv4 CIDR assignment.
+    pub struct WintunDevice {
+        config: TunConfig,
+        assigned_ip: Ipv4Addr,
+        inner: Arc<WintunInner>,
+    }
+
+    impl fmt::Debug for WintunDevice {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("WintunDevice")
+                .field("config", &self.config)
+                .field("assigned_ip", &self.assigned_ip)
+                .finish()
+        }
+    }
+
+    impl WintunDevice {
+        /// Loads `wintun.dll` from `dll_path`, creates the virtual adapter, assigns the
+        /// configured IPv4 CIDR address via IP Helper API, and starts a Wintun packet session.
+        pub fn open(config: TunConfig, dll_path: &Path) -> Result<Self, TransportError> {
+            config.validate()?;
+            let api = WintunApi::load(dll_path)?;
+
+            let name_w = to_utf16_nul(&config.name);
+            let type_w = to_utf16_nul(WINTUN_TUNNEL_TYPE);
+
+            // SAFETY: Valid NUL-terminated UTF-16 strings; null GUID lets Wintun generate one.
+            let adapter =
+                unsafe { (api.create_adapter)(name_w.as_ptr(), type_w.as_ptr(), ptr::null()) };
+            if adapter.is_null() {
+                // SAFETY: `GetLastError` retrieves the Win32 error for the failed API call.
+                let err = unsafe { GetLastError() };
+                let reason = if err == ERROR_ACCESS_DENIED {
+                    format!(
+                        "WintunCreateAdapter('{}') denied (ERROR_ACCESS_DENIED): Administrator privileges are required to create a Windows Wintun adapter; use MemoryTunDevice for unprivileged testing",
+                        config.name
+                    )
+                } else {
+                    format!(
+                        "WintunCreateAdapter('{}') failed with Win32 error {err} ({})",
+                        config.name,
+                        std::io::Error::from_raw_os_error(err as i32)
+                    )
+                };
+                return Err(TransportError::UnsupportedBackend {
+                    backend: "wintun".to_string(),
+                    reason,
+                });
+            }
+
+            // Retrieve adapter LUID and configure IPv4 CIDR via IP Helper API.
+            // SAFETY: `luid` is a valid out-pointer for `WintunGetAdapterLUID`.
+            let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
+            unsafe { (api.get_adapter_luid)(adapter, &mut luid) };
+
+            let assigned_ip = tun_interface_ipv4(config.ipv4_cidr);
+            if let Err(err) =
+                configure_adapter_ipv4(luid, assigned_ip, config.ipv4_cidr.prefix_len())
+            {
+                // SAFETY: Clean up the created adapter on IP configuration failure.
+                unsafe { (api.close_adapter)(adapter) };
+                return Err(err);
+            }
+
+            // Start packet ring session.
+            // SAFETY: `adapter` is valid and `WINTUN_RING_CAPACITY` is a valid power-of-2 ring size.
+            let session = unsafe { (api.start_session)(adapter, WINTUN_RING_CAPACITY) };
+            if session.is_null() {
+                let err = unsafe { GetLastError() };
+                unsafe { (api.close_adapter)(adapter) };
+                return Err(TransportError::UnsupportedBackend {
+                    backend: "wintun".to_string(),
+                    reason: format!(
+                        "WintunStartSession('{}') failed with Win32 error {err}",
+                        config.name
+                    ),
+                });
+            }
+
+            // SAFETY: `session` is valid.
+            let read_event = unsafe { (api.get_read_wait_event)(session) };
+
+            Ok(Self {
+                config,
+                assigned_ip,
+                inner: Arc::new(WintunInner {
+                    api,
+                    adapter,
+                    session,
+                    read_event,
+                    closed: AtomicBool::new(false),
+                }),
+            })
+        }
+
+        /// Returns the validated [`TunConfig`].
+        pub fn config(&self) -> &TunConfig {
+            &self.config
+        }
+
+        /// Returns the IPv4 address assigned to this Wintun interface.
+        pub const fn assigned_ipv4(&self) -> Ipv4Addr {
+            self.assigned_ip
+        }
+    }
+
+    #[async_trait]
+    impl TunDevice for WintunDevice {
+        fn name(&self) -> &str {
+            &self.config.name
+        }
+
+        fn mtu(&self) -> u16 {
+            self.config.mtu
+        }
+
+        async fn read_packet(&self) -> Result<Bytes, TransportError> {
+            let inner = Arc::clone(&self.inner);
+            tokio::task::spawn_blocking(move || -> Result<Bytes, TransportError> {
+                loop {
+                    if inner.closed.load(Ordering::Acquire) {
+                        return Err(TransportError::ChannelClosed);
+                    }
+
+                    let mut pkt_size: u32 = 0;
+                    // SAFETY: `inner.session` is open while `inner` is alive.
+                    let pkt_ptr =
+                        unsafe { (inner.api.receive_packet)(inner.session, &mut pkt_size) };
+                    if !pkt_ptr.is_null() {
+                        // SAFETY: `WintunReceivePacket` returns `pkt_size` readable bytes valid
+                        // until `WintunReleaseReceivePacket`.
+                        let bytes = unsafe {
+                            let slice = std::slice::from_raw_parts(pkt_ptr, pkt_size as usize);
+                            let copied = Bytes::copy_from_slice(slice);
+                            (inner.api.release_receive_packet)(inner.session, pkt_ptr);
+                            copied
+                        };
+                        return Ok(bytes);
+                    }
+
+                    let err = unsafe { GetLastError() };
+                    if err == ERROR_NO_MORE_ITEMS {
+                        if inner.read_event.is_null() {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            continue;
+                        }
+                        // SAFETY: `read_event` is an auto-reset event owned by the active session.
+                        let wait =
+                            unsafe { WaitForSingleObject(inner.read_event, WINTUN_READ_WAIT_MS) };
+                        if wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT {
+                            continue;
+                        }
+                        return Err(TransportError::Io(std::io::Error::last_os_error()));
+                    }
+
+                    return Err(TransportError::Io(std::io::Error::from_raw_os_error(
+                        err as i32,
+                    )));
+                }
+            })
+            .await
+            .map_err(|err| TransportError::Io(std::io::Error::other(err.to_string())))?
+        }
+
+        async fn write_packet(&self, ip_packet: &[u8]) -> Result<(), TransportError> {
+            if ip_packet.is_empty() {
+                return Err(TransportError::InvalidPacket(
+                    "cannot write empty L3 IP packet to Wintun device".to_string(),
+                ));
+            }
+            if ip_packet.len() > self.config.mtu as usize {
+                return Err(TransportError::InvalidPacket(format!(
+                    "IP packet length {} exceeds Wintun '{}' MTU {}",
+                    ip_packet.len(),
+                    self.config.name,
+                    self.config.mtu
+                )));
+            }
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(TransportError::ChannelClosed);
+            }
+
+            let pkt_len = u32::try_from(ip_packet.len()).map_err(|_| {
+                TransportError::InvalidPacket("IP packet length exceeds u32".to_string())
+            })?;
+
+            // SAFETY: Allocates a writable slot of `pkt_len` bytes in Wintun's send ring,
+            // copies the L3 IP packet into it, and commits it via `WintunSendPacket`.
+            let dst = unsafe { (self.inner.api.allocate_send_packet)(self.inner.session, pkt_len) };
+            if dst.is_null() {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_BUFFER_OVERFLOW {
+                    return Err(TransportError::Io(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "Wintun send ring buffer full (ERROR_BUFFER_OVERFLOW)",
+                    )));
+                }
+                return Err(TransportError::Io(std::io::Error::from_raw_os_error(
+                    err as i32,
+                )));
+            }
+
+            unsafe {
+                ptr::copy_nonoverlapping(ip_packet.as_ptr(), dst, ip_packet.len());
+                (self.inner.api.send_packet)(self.inner.session, dst);
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use wintun_win::{WintunDevice, WINTUN_RING_CAPACITY};
 
 #[cfg(test)]
 mod tests {

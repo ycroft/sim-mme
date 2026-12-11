@@ -22,7 +22,7 @@ pub use enb::{AttachSummary, SimEnbClient, SimEnbConfig};
 pub use error::SimEnbError;
 pub use gtpu_peer::{GtpuPeerStats, SimGtpuPeer};
 pub use ue::{
-    AuthOutcome, SimUe, SimUeConfig, ALL_EEA_MASK, ALL_EIA_MASK, DEFAULT_IMEISV,
+    AuthOutcome, SimBearer, SimUe, SimUeConfig, ALL_EEA_MASK, ALL_EIA_MASK, DEFAULT_IMEISV,
     DEFAULT_NR_SEC_CAP,
 };
 
@@ -1274,5 +1274,847 @@ mod tests {
     fn transport_ip_roundtrip_check() {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 2152);
         assert_eq!(addr.port(), mme_gtpu::GTPU_PORT);
+    }
+
+    #[test]
+    fn ue_dedicated_bearer_nas_activate_and_deactivate() {
+        let plmn = PlmnId::parse("001", "01").expect("plmn");
+        let sn_id = plmn.to_tbcd_bytes();
+        let opc = compute_opc(&TEST_K, &TEST_OP);
+        let mut ue = make_milenage_ue(0);
+
+        let (autn, _, kasme) =
+            build_milenage_autn_and_av(&TEST_K, &opc, &TEST_RAND, 32, &TEST_AMF, &sn_id);
+        assert!(ue
+            .handle_auth_request(TEST_RAND, autn, sn_id)
+            .expect("aka")
+            .is_success());
+
+        let mut mme_sec = NasSecurityState::new(
+            derive_knas_enc(&kasme, CipheringAlgorithm::Eea2),
+            derive_knas_int(&kasme, IntegrityAlgorithm::Eia2),
+            CipheringAlgorithm::Eea2,
+            IntegrityAlgorithm::Eia2,
+            0,
+        );
+        let smc_plain = EmmMessage::SecurityModeCommand(SecurityModeCommand {
+            selected_algorithms: NasSecurityAlgorithms {
+                ciphering: CipheringAlgorithm::Eea2,
+                integrity: IntegrityAlgorithm::Eia2,
+            },
+            ksi: 0,
+            replayed_ue_security_capabilities: UeSecurityCapability {
+                raw: vec![ALL_EEA_MASK, ALL_EIA_MASK],
+            },
+            imeisv_request: None,
+            replayed_nonce_ue: None,
+            nonce_mme: None,
+            replayed_ue_additional_security_capability: None,
+        })
+        .encode()
+        .expect("smc");
+        let smc_wire = mme_sec
+            .protect_dl(SecurityHeaderType::IntegrityProtectedNewSecCtx, &smc_plain)
+            .expect("protect smc");
+        let smc_comp = ue.handle_security_mode_command(&smc_wire).expect("ue smc");
+        mme_sec.unprotect_ul(&smc_comp).expect("mme smc comp");
+
+        // 1. Activate Dedicated EPS Bearer Context (EBI=6, QCI=1)
+        let act_req_plain = EsmMessage::ActivateDedicatedEpsBearerContextRequest(
+            mme_nas::ActivateDedicatedEpsBearerContextRequest {
+                ebi: 6,
+                pti: 0,
+                linked_ebi: 5,
+                eps_qos: EpsQualityOfService::non_gbr(1),
+                tft: mme_nas::TrafficFlowTemplate::new(vec![0x20]).expect("tft"),
+                transaction_identifier: None,
+                negotiated_qos: None,
+                negotiated_llc_sapi: None,
+                radio_priority: None,
+                packet_flow_id: None,
+                pco: None,
+                epco: None,
+            },
+        )
+        .encode()
+        .expect("encode act ded req");
+        let act_req_wire = mme_sec
+            .protect_dl(
+                SecurityHeaderType::IntegrityProtectedAndCiphered,
+                &act_req_plain,
+            )
+            .expect("protect act ded req");
+
+        let (ebi, accept_wire) = ue
+            .handle_activate_dedicated_bearer(&act_req_wire)
+            .expect("handle activate dedicated bearer");
+        assert_eq!(ebi.value(), 6);
+        assert!(ue.dedicated_bearers.contains_key(&ebi));
+        assert_eq!(ue.dedicated_bearers.get(&ebi).and_then(|b| b.qci), Some(1));
+
+        let unprot_accept = mme_sec
+            .unprotect_ul(&accept_wire)
+            .expect("mme unprotect ded accept");
+        assert!(unprot_accept.mac_verified);
+        match unprot_accept.pdu {
+            PlainNasMessage::Esm(EsmMessage::ActivateDedicatedEpsBearerContextAccept(acc)) => {
+                assert_eq!(acc.ebi, 6);
+                assert_eq!(acc.pti, 0);
+            }
+            other => panic!("expected ActivateDedicatedEpsBearerContextAccept, got {other:?}"),
+        }
+
+        // 2. Deactivate EPS Bearer Context (EBI=6)
+        let deact_req_plain = EsmMessage::DeactivateEpsBearerContextRequest(
+            mme_nas::DeactivateEpsBearerContextRequest {
+                ebi: 6,
+                pti: 0,
+                esm_cause: mme_nas::EsmCause::REGULAR_DEACTIVATION,
+                pco: None,
+                back_off_timer: None,
+                epco: None,
+            },
+        )
+        .encode()
+        .expect("encode deact req");
+        let deact_req_wire = mme_sec
+            .protect_dl(
+                SecurityHeaderType::IntegrityProtectedAndCiphered,
+                &deact_req_plain,
+            )
+            .expect("protect deact req");
+
+        let (deact_ebi, deact_accept_wire) = ue
+            .handle_deactivate_bearer(&deact_req_wire)
+            .expect("handle deactivate bearer");
+        assert_eq!(deact_ebi.value(), 6);
+        assert!(!ue.dedicated_bearers.contains_key(&deact_ebi));
+
+        let unprot_deact = mme_sec
+            .unprotect_ul(&deact_accept_wire)
+            .expect("mme unprotect deact accept");
+        assert!(unprot_deact.mac_verified);
+        match unprot_deact.pdu {
+            PlainNasMessage::Esm(EsmMessage::DeactivateEpsBearerContextAccept(acc)) => {
+                assert_eq!(acc.ebi, 6);
+                assert_eq!(acc.pti, 0);
+            }
+            other => panic!("expected DeactivateEpsBearerContextAccept, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sim_enb_client_phase2_dedicated_bearers_config_overload_and_secondary_rat() {
+        let plmn = PlmnId::parse("001", "01").expect("plmn");
+        let sn_id = plmn.to_tbcd_bytes();
+        let opc = compute_opc(&TEST_K, &TEST_OP);
+        let ded_mme_ul_teid = Teid(0x7100_0006);
+        let ded_enb_dl_teid = Teid(0x1100_0006);
+        let mme_ue_id = mme_common::MmeUeS1apId(888);
+
+        let mme_udp = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind mme udp");
+        let mme_udp_port = mme_udp.local_addr().expect("mme udp addr").port();
+
+        let hub = Arc::new(MemoryHub::new());
+        let mme_sctp_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 36420));
+        let enb_sctp_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40020));
+        let sctp_cfg = UserspaceSctpConfig::default();
+
+        let listener = UserspaceSctpListener::bind(hub.bind(mme_sctp_addr), sctp_cfg.clone())
+            .expect("bind sctp listener");
+
+        // Pre-establish UE + MME NAS security context for focused Phase 2 loopback testing
+        let mut ue = make_milenage_ue(0);
+        ue.mme_ue_s1ap_id = Some(mme_ue_id);
+        let (autn, _, kasme) =
+            build_milenage_autn_and_av(&TEST_K, &opc, &TEST_RAND, 32, &TEST_AMF, &sn_id);
+        ue.handle_auth_request(TEST_RAND, autn, sn_id).expect("aka");
+        let mut mme_sec = NasSecurityState::new(
+            derive_knas_enc(&kasme, CipheringAlgorithm::Eea2),
+            derive_knas_int(&kasme, IntegrityAlgorithm::Eia2),
+            CipheringAlgorithm::Eea2,
+            IntegrityAlgorithm::Eia2,
+            0,
+        );
+        let smc_plain = EmmMessage::SecurityModeCommand(SecurityModeCommand {
+            selected_algorithms: NasSecurityAlgorithms {
+                ciphering: CipheringAlgorithm::Eea2,
+                integrity: IntegrityAlgorithm::Eia2,
+            },
+            ksi: 0,
+            replayed_ue_security_capabilities: UeSecurityCapability {
+                raw: vec![ALL_EEA_MASK, ALL_EIA_MASK],
+            },
+            imeisv_request: None,
+            replayed_nonce_ue: None,
+            nonce_mme: None,
+            replayed_ue_additional_security_capability: None,
+        })
+        .encode()
+        .expect("smc");
+        let smc_wire = mme_sec
+            .protect_dl(SecurityHeaderType::IntegrityProtectedNewSecCtx, &smc_plain)
+            .expect("protect smc");
+        let smc_comp = ue.handle_security_mode_command(&smc_wire).expect("ue smc");
+        mme_sec.unprotect_ul(&smc_comp).expect("mme smc comp");
+
+        let ue_enb_id = ue.enb_ue_s1ap_id.value();
+
+        let server_task = tokio::spawn(async move {
+            let assoc = listener.accept().await.expect("accept enb");
+
+            async fn rx(assoc: &dyn SctpAssociation) -> (u16, S1apPdu) {
+                let m = assoc.recv().await.expect("server recv");
+                (m.stream_id, S1apPdu::decode(&m.payload).expect("decode"))
+            }
+            async fn tx(assoc: &dyn SctpAssociation, stream: u16, pdu: &S1apPdu) {
+                assoc
+                    .send(SctpMessage::s1ap(stream, pdu.encode().expect("encode")))
+                    .await
+                    .expect("server send");
+            }
+
+            // 1. E-RABSetupRequest -> expect E-RABSetupResponse + UplinkNASTransport(ActivateDedicatedAccept)
+            let act_nas_plain = EsmMessage::ActivateDedicatedEpsBearerContextRequest(
+                mme_nas::ActivateDedicatedEpsBearerContextRequest {
+                    ebi: 6,
+                    pti: 0,
+                    linked_ebi: 5,
+                    eps_qos: EpsQualityOfService::non_gbr(1),
+                    tft: mme_nas::TrafficFlowTemplate::new(vec![0x20]).expect("tft"),
+                    transaction_identifier: None,
+                    negotiated_qos: None,
+                    negotiated_llc_sapi: None,
+                    radio_priority: None,
+                    packet_flow_id: None,
+                    pco: None,
+                    epco: None,
+                },
+            )
+            .encode()
+            .expect("act ded");
+            let act_nas_wire = mme_sec
+                .protect_dl(
+                    SecurityHeaderType::IntegrityProtectedAndCiphered,
+                    &act_nas_plain,
+                )
+                .expect("protect act ded");
+
+            let setup_req = mme_s1ap::ERabSetupRequest {
+                mme_ue_s1ap_id: mme_ue_id.value(),
+                enb_ue_s1ap_id: ue_enb_id,
+                ue_ambr: None,
+                e_rabs_to_be_setup: vec![mme_s1ap::ERabToBeSetupItemBearerSuReq {
+                    e_rab_id: 6,
+                    qos: ERabLevelQosParameters {
+                        qci: 1,
+                        arp_priority: 2,
+                        pre_emption_capability: false,
+                        pre_emption_vulnerability: false,
+                        gbr_qos: None,
+                    },
+                    transport_layer_address: TransportLayerAddress::from_ipv4(Ipv4Addr::LOCALHOST),
+                    gtp_teid: GtpTeid(ded_mme_ul_teid.value()),
+                    nas_pdu: S1apNasPdu::new(act_nas_wire),
+                }],
+            };
+            tx(assoc.as_ref(), 1, &setup_req.to_pdu()).await;
+
+            let (_, pdu) = rx(assoc.as_ref()).await;
+            let setup_resp =
+                mme_s1ap::ERabSetupResponse::from_pdu(&pdu).expect("ERabSetupResponse");
+            assert_eq!(setup_resp.e_rabs_setup.as_ref().expect("setup list").len(), 1);
+            assert_eq!(
+                setup_resp.e_rabs_setup.as_ref().expect("setup list")[0].gtp_teid,
+                GtpTeid(ded_enb_dl_teid.value())
+            );
+
+            let (_, pdu) = rx(assoc.as_ref()).await;
+            let ul_acc = UplinkNasTransport::from_pdu(&pdu).expect("UL ActivateDedicatedAccept");
+            let unprot = mme_sec
+                .unprotect_ul(ul_acc.nas_pdu.as_bytes())
+                .expect("unprot ded accept");
+            assert!(matches!(
+                unprot.pdu,
+                PlainNasMessage::Esm(EsmMessage::ActivateDedicatedEpsBearerContextAccept(_))
+            ));
+
+            // 2. E-RABModifyRequest -> expect E-RABModifyResponse
+            let mod_req = mme_s1ap::ERabModifyRequest {
+                mme_ue_s1ap_id: mme_ue_id.value(),
+                enb_ue_s1ap_id: ue_enb_id,
+                ue_ambr: None,
+                e_rabs_to_be_modified: vec![mme_s1ap::ERabToBeModifiedItemBearerModReq {
+                    e_rab_id: 6,
+                    qos: ERabLevelQosParameters {
+                        qci: 2,
+                        arp_priority: 3,
+                        pre_emption_capability: false,
+                        pre_emption_vulnerability: true,
+                        gbr_qos: None,
+                    },
+                    nas_pdu: S1apNasPdu::new(bytes::Bytes::from_static(&[0x01, 0x02])),
+                }],
+            };
+            tx(assoc.as_ref(), 1, &mod_req.to_pdu()).await;
+            let (_, pdu) = rx(assoc.as_ref()).await;
+            let mod_resp =
+                mme_s1ap::ERabModifyResponse::from_pdu(&pdu).expect("ERabModifyResponse");
+            assert_eq!(
+                mod_resp.e_rabs_modified.as_ref().expect("modified")[0].e_rab_id,
+                6
+            );
+
+            // 3. E-RABReleaseCommand (with DeactivateEpsBearerContextRequest NAS) -> ReleaseResponse + UL Accept
+            let deact_plain = EsmMessage::DeactivateEpsBearerContextRequest(
+                mme_nas::DeactivateEpsBearerContextRequest {
+                    ebi: 6,
+                    pti: 0,
+                    esm_cause: mme_nas::EsmCause::REGULAR_DEACTIVATION,
+                    pco: None,
+                    back_off_timer: None,
+                    epco: None,
+                },
+            )
+            .encode()
+            .expect("deact");
+            let deact_wire = mme_sec
+                .protect_dl(
+                    SecurityHeaderType::IntegrityProtectedAndCiphered,
+                    &deact_plain,
+                )
+                .expect("protect deact");
+
+            let rel_cmd = mme_s1ap::ERabReleaseCommand {
+                mme_ue_s1ap_id: mme_ue_id.value(),
+                enb_ue_s1ap_id: ue_enb_id,
+                ue_ambr: None,
+                e_rabs_to_be_released: vec![mme_s1ap::ERabItem {
+                    e_rab_id: 6,
+                    cause: Cause::Nas(CauseNas::NormalRelease),
+                }],
+                nas_pdu: Some(S1apNasPdu::new(deact_wire)),
+            };
+            tx(assoc.as_ref(), 1, &rel_cmd.to_pdu()).await;
+            let (_, pdu) = rx(assoc.as_ref()).await;
+            let rel_resp =
+                mme_s1ap::ERabReleaseResponse::from_pdu(&pdu).expect("ERabReleaseResponse");
+            assert_eq!(
+                rel_resp.e_rabs_released.as_ref().expect("released")[0].e_rab_id,
+                6
+            );
+            let (_, pdu) = rx(assoc.as_ref()).await;
+            let ul_deact = UplinkNasTransport::from_pdu(&pdu).expect("UL DeactAccept");
+            let unprot_deact = mme_sec
+                .unprotect_ul(ul_deact.nas_pdu.as_bytes())
+                .expect("unprot deact");
+            assert!(matches!(
+                unprot_deact.pdu,
+                PlainNasMessage::Esm(EsmMessage::DeactivateEpsBearerContextAccept(_))
+            ));
+
+            // 4. E-RABReleaseIndication from eNB
+            let (_, pdu) = rx(assoc.as_ref()).await;
+            let rel_ind =
+                mme_s1ap::ERabReleaseIndication::from_pdu(&pdu).expect("ERabReleaseIndication");
+            assert_eq!(rel_ind.e_rabs_released[0].e_rab_id, 6);
+
+            // 5. UEContextModificationRequest -> UEContextModificationResponse
+            let ucm_req = mme_s1ap::UeContextModificationRequest {
+                mme_ue_s1ap_id: mme_ue_id.value(),
+                enb_ue_s1ap_id: ue_enb_id,
+                security_key: None,
+                subscriber_profile_id_for_rfp: Some(7),
+                ue_ambr: None,
+                ue_security_capabilities: None,
+                nr_ue_security_capabilities: None,
+            };
+            tx(assoc.as_ref(), 1, &ucm_req.to_pdu()).await;
+            let (_, pdu) = rx(assoc.as_ref()).await;
+            let ucm_resp = mme_s1ap::UeContextModificationResponse::from_pdu(&pdu)
+                .expect("UeContextModificationResponse");
+            assert_eq!(ucm_resp.mme_ue_s1ap_id, mme_ue_id.value());
+
+            // 6. ENBConfigurationUpdate -> ENBConfigurationUpdateAcknowledge
+            let (_, pdu) = rx(assoc.as_ref()).await;
+            let enb_upd = mme_s1ap::EnbConfigurationUpdate::from_pdu(&pdu)
+                .expect("EnbConfigurationUpdate");
+            assert_eq!(enb_upd.enb_name.as_deref(), Some("Renamed-MeNB-99"));
+            tx(
+                assoc.as_ref(),
+                0,
+                &mme_s1ap::EnbConfigurationUpdateAcknowledge::default().to_pdu(),
+            )
+            .await;
+
+            // 7. MMEConfigurationUpdate -> MMEConfigurationUpdateAcknowledge
+            let mme_upd = mme_s1ap::MmeConfigurationUpdate {
+                mme_name: Some("Updated-MME".to_string()),
+                served_gummeis: None,
+                relative_mme_capacity: Some(200),
+            };
+            tx(assoc.as_ref(), 0, &mme_upd.to_pdu()).await;
+            let (_, pdu) = rx(assoc.as_ref()).await;
+            let _mme_ack = mme_s1ap::MmeConfigurationUpdateAcknowledge::from_pdu(&pdu)
+                .expect("MmeConfigurationUpdateAcknowledge");
+
+            // 8. NASNonDeliveryIndication
+            let (_, pdu) = rx(assoc.as_ref()).await;
+            let ndi = mme_s1ap::NasNonDeliveryIndication::from_pdu(&pdu)
+                .expect("NasNonDeliveryIndication");
+            assert_eq!(ndi.nas_pdu.as_bytes(), &[0xDE, 0xAD, 0xBE, 0xEF]);
+
+            // 9. OverloadStart / OverloadStop
+            tx(
+                assoc.as_ref(),
+                0,
+                &mme_s1ap::OverloadStart {
+                    overload_response: mme_s1ap::OverloadResponse::OverloadAction(
+                        mme_s1ap::OverloadAction::RejectRrcCrNonEmergencyMoDt,
+                    ),
+                }
+                .to_pdu(),
+            )
+            .await;
+            tx(assoc.as_ref(), 0, &mme_s1ap::OverloadStop.to_pdu()).await;
+
+            // 10. SecondaryRATDataUsageReport
+            let (_, pdu) = rx(assoc.as_ref()).await;
+            let usage = mme_s1ap::SecondaryRatDataUsageReport::from_pdu(&pdu)
+                .expect("SecondaryRatDataUsageReport");
+            assert_eq!(usage.secondary_rat_data_usage_report_list.len(), 1);
+            assert_eq!(usage.secondary_rat_data_usage_report_list[0].e_rab_id, 5);
+            assert_eq!(
+                usage.secondary_rat_data_usage_report_list[0].e_rab_usage_report_list[0]
+                    .usage_count_ul,
+                123_456
+            );
+            assert_eq!(
+                usage.secondary_rat_data_usage_report_list[0].e_rab_usage_report_list[0]
+                    .usage_count_dl,
+                654_321
+            );
+
+            let _ = assoc.recv().await;
+        });
+
+        let client_assoc =
+            UserspaceSctpClient::connect(hub.bind(enb_sctp_addr), mme_sctp_addr, sctp_cfg)
+                .await
+                .expect("connect enb");
+        let menb_peer = SimGtpuPeer::bind_loopback(true).await.expect("bind menb");
+        let mut client = SimEnbClient::new(
+            SimEnbConfig::macro_default(plmn, 0x00105, 1)
+                .with_mme_gtpu_port(mme_udp_port)
+                .with_timeout(Duration::from_secs(3)),
+            Box::new(client_assoc),
+            menb_peer,
+        );
+
+        // 1. E-RABSetupRequest + verify live GTP-U echo on dedicated bearer TEID!
+        let pdu = client
+            .recv_next_pdu(Duration::from_secs(2))
+            .await
+            .expect("recv ERabSetupRequest");
+        let setup_req = mme_s1ap::ERabSetupRequest::from_pdu(&pdu).expect("decode setup req");
+        let setup_resp = client
+            .handle_erab_setup_request(&setup_req, &mut ue, ded_enb_dl_teid)
+            .await
+            .expect("handle_erab_setup_request");
+        assert_eq!(setup_resp.e_rabs_setup.as_ref().expect("setup").len(), 1);
+        let ded_ebi = mme_common::Ebi::new(6).expect("ebi 6");
+        assert_eq!(
+            ue.dedicated_bearers
+                .get(&ded_ebi)
+                .and_then(|b| b.local_dl_teid),
+            Some(ded_enb_dl_teid)
+        );
+
+        // Verify dedicated bearer GTP-U echo route works over real UDP!
+        let inner_icmp = build_ipv4_icmp_echo_request(
+            Ipv4Addr::new(10, 45, 0, 1),
+            Ipv4Addr::new(10, 45, 0, 11),
+            0x0066,
+            1,
+            b"ded-bearer-ping",
+        )
+        .expect("icmp");
+        mme_udp
+            .send_to(
+                &GtpuPacket::g_pdu(ded_enb_dl_teid, inner_icmp).encode(),
+                client.menb_gtpu().local_addr(),
+            )
+            .await
+            .expect("send ded gpdu");
+        let mut rx_buf = [0u8; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), mme_udp.recv_from(&mut rx_buf))
+            .await
+            .expect("ded echo timeout")
+            .expect("recv ded echo");
+        let echoed = GtpuPacket::decode(&rx_buf[..n]).expect("decode echoed");
+        assert_eq!(echoed.header.teid, ded_mme_ul_teid);
+
+        // 2. E-RABModifyRequest
+        let pdu = client
+            .recv_next_pdu(Duration::from_secs(2))
+            .await
+            .expect("recv ERabModifyRequest");
+        let mod_req = mme_s1ap::ERabModifyRequest::from_pdu(&pdu).expect("decode mod req");
+        client
+            .handle_erab_modify_request(&mod_req)
+            .await
+            .expect("handle_erab_modify_request");
+
+        // 3. E-RABReleaseCommand
+        let pdu = client
+            .recv_next_pdu(Duration::from_secs(2))
+            .await
+            .expect("recv ERabReleaseCommand");
+        let rel_cmd = mme_s1ap::ERabReleaseCommand::from_pdu(&pdu).expect("decode rel cmd");
+        client
+            .handle_erab_release_command(&rel_cmd, &mut ue)
+            .await
+            .expect("handle_erab_release_command");
+        assert!(!ue.dedicated_bearers.contains_key(&ded_ebi));
+
+        // 4. E-RABReleaseIndication
+        client
+            .send_erab_release_indication(
+                &ue,
+                ded_ebi,
+                Cause::RadioNetwork(CauseRadioNetwork::RadioConnectionWithUeLost),
+            )
+            .await
+            .expect("send_erab_release_indication");
+
+        // 5. UEContextModificationRequest
+        let pdu = client
+            .recv_next_pdu(Duration::from_secs(2))
+            .await
+            .expect("recv UEContextModificationRequest");
+        let ucm_req =
+            mme_s1ap::UeContextModificationRequest::from_pdu(&pdu).expect("decode ucm req");
+        client
+            .handle_ue_context_modification_request(&ucm_req)
+            .await
+            .expect("handle_ue_context_modification_request");
+
+        // 6. ENBConfigurationUpdate
+        client
+            .send_enb_configuration_update(Some("Renamed-MeNB-99".to_string()))
+            .await
+            .expect("send_enb_configuration_update");
+        assert_eq!(client.config().enb_name.as_deref(), Some("Renamed-MeNB-99"));
+
+        // 7. MMEConfigurationUpdate
+        let pdu = client
+            .recv_next_pdu(Duration::from_secs(2))
+            .await
+            .expect("recv MMEConfigurationUpdate");
+        let mme_upd =
+            mme_s1ap::MmeConfigurationUpdate::from_pdu(&pdu).expect("decode mme cfg upd");
+        client
+            .handle_mme_configuration_update(&mme_upd)
+            .await
+            .expect("handle_mme_configuration_update");
+        assert_eq!(client.mme_name(), Some("Updated-MME"));
+        assert_eq!(client.relative_mme_capacity(), Some(200));
+
+        // 8. NASNonDeliveryIndication
+        client
+            .send_nas_non_delivery_indication(
+                &ue,
+                bytes::Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF]),
+                Cause::RadioNetwork(CauseRadioNetwork::RadioConnectionWithUeLost),
+            )
+            .await
+            .expect("send_nas_non_delivery_indication");
+
+        // 9. OverloadStart & OverloadStop
+        assert!(!client.is_overloaded());
+        client
+            .wait_overload_start()
+            .await
+            .expect("wait_overload_start");
+        assert!(client.is_overloaded());
+        assert_eq!(
+            client.overload_action(),
+            Some(mme_s1ap::OverloadAction::RejectRrcCrNonEmergencyMoDt)
+        );
+        client
+            .wait_overload_stop()
+            .await
+            .expect("wait_overload_stop");
+        assert!(!client.is_overloaded());
+
+        // 10. SecondaryRATDataUsageReport
+        client
+            .send_secondary_rat_data_usage_report(&ue, mme_common::Ebi::DEFAULT, 123_456, 654_321)
+            .await
+            .expect("send_secondary_rat_data_usage_report");
+
+        client.shutdown().await.expect("shutdown");
+        server_task.await.expect("server task ok");
+    }
+
+    #[tokio::test]
+    async fn sim_enb_client_dual_enb_s1_handover_and_cancel_flow() {
+        let plmn = PlmnId::parse("001", "01").expect("plmn");
+        let mme_ue_id = mme_common::MmeUeS1apId(999);
+        let target_enb_ue_id = EnbUeS1apId::new(202).expect("target enb ue id");
+        let mme_ul_teid = Teid(0x7200_0005);
+        let target_dl_teid = Teid(0x2200_0005);
+
+        let mme_udp = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind mme udp");
+        let mme_udp_port = mme_udp.local_addr().expect("mme udp addr").port();
+
+        let hub = Arc::new(MemoryHub::new());
+        let mme_sctp_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 36421));
+        let src_sctp_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40021));
+        let tgt_sctp_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40022));
+        let sctp_cfg = UserspaceSctpConfig::default();
+
+        let listener = UserspaceSctpListener::bind(hub.bind(mme_sctp_addr), sctp_cfg.clone())
+            .expect("bind sctp listener");
+
+        let mut ue = make_milenage_ue(0);
+        ue.mme_ue_s1ap_id = Some(mme_ue_id);
+
+        let target_cfg = SimEnbConfig::macro_default(plmn, 0x00202, 2)
+            .with_enb_name("Target-eNB-02")
+            .with_mme_gtpu_port(mme_udp_port)
+            .with_timeout(Duration::from_secs(3));
+        let target_global_id = target_cfg.global_enb_id();
+        let target_tai = target_cfg.tai();
+
+        let server_task = tokio::spawn(async move {
+            let src_assoc = listener.accept().await.expect("accept src enb");
+            let tgt_assoc = listener.accept().await.expect("accept tgt enb");
+
+            async fn rx(assoc: &dyn SctpAssociation) -> (u16, S1apPdu) {
+                let m = assoc.recv().await.expect("server recv");
+                (m.stream_id, S1apPdu::decode(&m.payload).expect("decode"))
+            }
+            async fn tx(assoc: &dyn SctpAssociation, stream: u16, pdu: &S1apPdu) {
+                assoc
+                    .send(SctpMessage::s1ap(stream, pdu.encode().expect("encode")))
+                    .await
+                    .expect("server send");
+            }
+
+            // Phase A: Full S1 Handover Source -> MME -> Target -> MME -> Source
+            let (st_src, pdu) = rx(src_assoc.as_ref()).await;
+            let ho_reqd = mme_s1ap::HandoverRequired::from_pdu(&pdu).expect("HandoverRequired");
+            assert_eq!(ho_reqd.mme_ue_s1ap_id, mme_ue_id.value());
+            assert!(!ho_reqd.source_to_target_transparent_container.is_empty());
+
+            // Forward HandoverRequest to Target eNB
+            let ho_req = mme_s1ap::HandoverRequest {
+                mme_ue_s1ap_id: mme_ue_id.value(),
+                handover_type: ho_reqd.handover_type,
+                cause: ho_reqd.cause,
+                ue_ambr: mme_s1ap::UeAggregateMaximumBitrate {
+                    dl: 1_000_000_000,
+                    ul: 500_000_000,
+                    extended_dl: None,
+                    extended_ul: None,
+                },
+                e_rabs_to_be_setup: vec![mme_s1ap::ERabToBeSetupItemHoReq {
+                    e_rab_id: 5,
+                    transport_layer_address: TransportLayerAddress::from_ipv4(Ipv4Addr::LOCALHOST),
+                    gtp_teid: GtpTeid(mme_ul_teid.value()),
+                    qos: ERabLevelQosParameters {
+                        qci: 9,
+                        arp_priority: 1,
+                        pre_emption_capability: false,
+                        pre_emption_vulnerability: true,
+                        gbr_qos: None,
+                    },
+                }],
+                source_to_target_transparent_container: ho_reqd
+                    .source_to_target_transparent_container,
+                ue_security_capabilities: mme_s1ap::UeSecurityCapabilities {
+                    encryption_algorithms: 0xE000,
+                    integrity_algorithms: 0xE000,
+                },
+                handover_restriction_list: None,
+                security_context: SecurityContext {
+                    next_hop_chaining_count: 1,
+                    next_hop_parameter: [0xAB; 32],
+                },
+            };
+            tx(tgt_assoc.as_ref(), 1, &ho_req.to_pdu()).await;
+
+            // Receive HandoverRequestAcknowledge from Target eNB
+            let (st_tgt, pdu) = rx(tgt_assoc.as_ref()).await;
+            let ho_ack = mme_s1ap::HandoverRequestAcknowledge::from_pdu(&pdu)
+                .expect("HandoverRequestAcknowledge");
+            assert_eq!(ho_ack.enb_ue_s1ap_id, target_enb_ue_id.value());
+            assert_eq!(ho_ack.e_rabs_admitted[0].gtp_teid, GtpTeid(target_dl_teid.value()));
+
+            // Send HandoverCommand to Source eNB
+            let ho_cmd = mme_s1ap::HandoverCommand {
+                mme_ue_s1ap_id: mme_ue_id.value(),
+                enb_ue_s1ap_id: ho_reqd.enb_ue_s1ap_id,
+                handover_type: mme_s1ap::HandoverType::IntraLte,
+                e_rabs_subject_to_data_forwarding: None,
+                e_rabs_to_release: None,
+                target_to_source_transparent_container: ho_ack
+                    .target_to_source_transparent_container,
+                criticality_diagnostics: None,
+            };
+            tx(src_assoc.as_ref(), st_src, &ho_cmd.to_pdu()).await;
+
+            // Source sends ENBStatusTransfer -> MME forwards MMEStatusTransfer to Target
+            let (_, pdu) = rx(src_assoc.as_ref()).await;
+            let enb_st = mme_s1ap::EnbStatusTransfer::from_pdu(&pdu).expect("EnbStatusTransfer");
+            assert_eq!(
+                enb_st.status_transfer_container.bearers_subject_to_status_transfer[0]
+                    .ul_count_value
+                    .pdcp_sn,
+                101
+            );
+            assert_eq!(
+                enb_st.status_transfer_container.bearers_subject_to_status_transfer[0]
+                    .dl_count_value
+                    .pdcp_sn,
+                202
+            );
+            let mme_st = mme_s1ap::MmeStatusTransfer {
+                mme_ue_s1ap_id: mme_ue_id.value(),
+                enb_ue_s1ap_id: target_enb_ue_id.value(),
+                status_transfer_container: enb_st.status_transfer_container,
+            };
+            tx(tgt_assoc.as_ref(), st_tgt, &mme_st.to_pdu()).await;
+
+            // Target sends HandoverNotify
+            let (_, pdu) = rx(tgt_assoc.as_ref()).await;
+            let notify = mme_s1ap::HandoverNotify::from_pdu(&pdu).expect("HandoverNotify");
+            assert_eq!(notify.enb_ue_s1ap_id, target_enb_ue_id.value());
+            assert_eq!(notify.tai, target_tai);
+
+            // Phase B: HandoverCancel -> HandoverCancelAcknowledge on Source eNB
+            let (st_cancel, pdu) = rx(src_assoc.as_ref()).await;
+            let cancel = mme_s1ap::HandoverCancel::from_pdu(&pdu).expect("HandoverCancel");
+            tx(
+                src_assoc.as_ref(),
+                st_cancel,
+                &mme_s1ap::HandoverCancelAcknowledge {
+                    mme_ue_s1ap_id: cancel.mme_ue_s1ap_id,
+                    enb_ue_s1ap_id: cancel.enb_ue_s1ap_id,
+                    criticality_diagnostics: None,
+                }
+                .to_pdu(),
+            )
+            .await;
+
+            let _ = src_assoc.recv().await;
+            let _ = tgt_assoc.recv().await;
+        });
+
+        let src_assoc =
+            UserspaceSctpClient::connect(hub.bind(src_sctp_addr), mme_sctp_addr, sctp_cfg.clone())
+                .await
+                .expect("connect src");
+        let tgt_assoc =
+            UserspaceSctpClient::connect(hub.bind(tgt_sctp_addr), mme_sctp_addr, sctp_cfg)
+                .await
+                .expect("connect tgt");
+
+        let src_peer = SimGtpuPeer::bind_loopback(true).await.expect("src peer");
+        let tgt_peer = SimGtpuPeer::bind_loopback(true).await.expect("tgt peer");
+
+        let mut src_enb = SimEnbClient::new(
+            SimEnbConfig::macro_default(plmn, 0x00101, 1)
+                .with_enb_name("Source-eNB-01")
+                .with_mme_gtpu_port(mme_udp_port)
+                .with_timeout(Duration::from_secs(3)),
+            Box::new(src_assoc),
+            src_peer,
+        );
+        let mut tgt_enb = SimEnbClient::new(target_cfg, Box::new(tgt_assoc), tgt_peer);
+
+        // 1. Source sends HandoverRequired
+        src_enb
+            .send_handover_required(&ue, target_global_id, target_tai)
+            .await
+            .expect("send_handover_required");
+
+        // 2. Target receives HandoverRequest & accepts it
+        let ho_req = tgt_enb
+            .wait_handover_request()
+            .await
+            .expect("wait_handover_request");
+        let ho_ack = tgt_enb
+            .accept_handover_request(&ho_req, target_enb_ue_id, target_dl_teid)
+            .await
+            .expect("accept_handover_request");
+        assert_eq!(ho_ack.e_rabs_admitted.len(), 1);
+
+        // Verify live GTP-U uplink echo route was registered on target eNB!
+        let ping = build_ipv4_icmp_echo_request(
+            Ipv4Addr::new(10, 45, 0, 1),
+            Ipv4Addr::new(10, 45, 0, 22),
+            0x0099,
+            1,
+            b"ho-target-ping",
+        )
+        .expect("icmp");
+        mme_udp
+            .send_to(
+                &GtpuPacket::g_pdu(target_dl_teid, ping).encode(),
+                tgt_enb.menb_gtpu().local_addr(),
+            )
+            .await
+            .expect("send target gpdu");
+        let mut rx_buf = [0u8; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), mme_udp.recv_from(&mut rx_buf))
+            .await
+            .expect("target echo timeout")
+            .expect("recv target echo");
+        assert_eq!(GtpuPacket::decode(&rx_buf[..n]).expect("gpdu").header.teid, mme_ul_teid);
+
+        // 3. Source receives HandoverCommand & sends ENBStatusTransfer
+        let ho_cmd = src_enb
+            .wait_handover_command()
+            .await
+            .expect("wait_handover_command");
+        assert!(!ho_cmd.target_to_source_transparent_container.is_empty());
+
+        src_enb
+            .send_enb_status_transfer(&ue, 101, 202)
+            .await
+            .expect("send_enb_status_transfer");
+
+        // 4. Target receives MMEStatusTransfer & sends HandoverNotify
+        let mme_st = tgt_enb
+            .wait_mme_status_transfer()
+            .await
+            .expect("wait_mme_status_transfer");
+        assert_eq!(
+            mme_st.status_transfer_container.bearers_subject_to_status_transfer[0]
+                .dl_count_value
+                .pdcp_sn,
+            202
+        );
+        tgt_enb
+            .send_handover_notify(mme_ue_id, target_enb_ue_id)
+            .await
+            .expect("send_handover_notify");
+
+        // 5. Source HandoverCancel -> HandoverCancelAcknowledge
+        let cancel_ack = src_enb
+            .send_handover_cancel(&ue, Cause::RadioNetwork(CauseRadioNetwork::HandoverCancelled))
+            .await
+            .expect("send_handover_cancel");
+        assert_eq!(cancel_ack.mme_ue_s1ap_id, mme_ue_id.value());
+
+        src_enb.shutdown().await.expect("src shutdown");
+        tgt_enb.shutdown().await.expect("tgt shutdown");
+        server_task.await.expect("server ok");
     }
 }

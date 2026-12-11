@@ -7,6 +7,7 @@
 //! (`SecHdr = 4`), encrypted Attach Accept/Complete (`SecHdr = 2`), Service Request Short MAC
 //! (`SecHdr = 12`), and protected MO Detach Request.
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use bytes::Bytes;
@@ -18,9 +19,10 @@ use mme_crypto::{
     milenage_f1_star, milenage_f5_star, sqn_from_bytes, sqn_to_bytes, xor_auth, MAX_SQN,
 };
 use mme_nas::{
-    pco_ids, ActivateDefaultEpsBearerContextAccept, AttachComplete, AttachRequest, DetachRequestMo,
-    DetachType, EmmCause, EmmMessage, EpsAttachType, EpsMobileIdentity, EsmInformationResponse,
-    EsmMessage, IdentityResponse, IdentityType, NasPdu, NasSecurityState, PcoEntry, PdnAddress,
+    pco_ids, ActivateDedicatedEpsBearerContextAccept, ActivateDefaultEpsBearerContextAccept,
+    AttachComplete, AttachRequest, DeactivateEpsBearerContextAccept, DetachRequestMo, DetachType,
+    EmmCause, EmmMessage, EpsAttachType, EpsMobileIdentity, EsmInformationResponse, EsmMessage,
+    IdentityResponse, IdentityType, NasPdu, NasSecurityState, PcoEntry, PdnAddress,
     PdnConnectivityRequest, PdnRequestType, PdnType, PlainNasMessage, ProtocolConfigurationOptions,
     SecurityHeaderType, SecurityModeComplete, UeAdditionalSecurityCapability, UeNetworkCapability,
 };
@@ -135,6 +137,23 @@ impl AuthOutcome {
     }
 }
 
+/// Active secondary/dedicated EPS bearer state tracked on [`SimUe`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimBearer {
+    /// Dedicated EPS Bearer Identity (`5..=15`).
+    pub ebi: Ebi,
+    /// Linked Default EPS Bearer Identity (`5..=15`).
+    pub linked_ebi: Ebi,
+    /// QCI advertised in `EPS Quality of Service` (e.g., `1` for VoLTE, `5` for IMS).
+    pub qci: Option<u8>,
+    /// Local eNB downlink GTP-U TEID allocated for this dedicated bearer.
+    pub local_dl_teid: Option<Teid>,
+    /// MME/SGW S1-U uplink socket address for this dedicated bearer.
+    pub mme_ul_addr: Option<SocketAddr>,
+    /// MME/SGW S1-U uplink TEID for this dedicated bearer.
+    pub mme_ul_teid: Option<Teid>,
+}
+
 /// Simulated UE combining a virtual USIM, EMM/ESM state, NAS security context, and S1-U tunnel state.
 #[derive(Debug, Clone)]
 pub struct SimUe {
@@ -160,6 +179,8 @@ pub struct SimUe {
     pub restrict_dcnr: Option<bool>,
     /// Active default EPS Bearer Identity (normally `Ebi(5)`).
     pub default_ebi: Ebi,
+    /// Active secondary/dedicated EPS bearers keyed by EBI.
+    pub dedicated_bearers: BTreeMap<Ebi, SimBearer>,
     /// Procedure Transaction Identity used in the latest ESM request.
     pub last_pti: u8,
     /// Current 3-bit NAS Key Set Identifier (`0..=7`, `7` = no key available).
@@ -200,6 +221,7 @@ impl SimUe {
             mtu: None,
             restrict_dcnr: None,
             default_ebi: Ebi::DEFAULT,
+            dedicated_bearers: BTreeMap::new(),
             last_pti: 1,
             ksi: 7,
             kasme: None,
@@ -693,6 +715,123 @@ impl SimUe {
         })
         .encode()?;
         Ok(sec.protect_ul(SecurityHeaderType::IntegrityProtectedAndCiphered, &plain)?)
+    }
+
+    /// Processes a Downlink `Activate Dedicated EPS Bearer Context Request` (`SecHdr = 2`):
+    /// - Verifies MAC-I and decrypts using `self.nas_sec`.
+    /// - Records the dedicated EPS bearer in `self.dedicated_bearers`.
+    /// - Returns `(ebi, encrypted ActivateDedicatedEpsBearerContextAccept)` (`SecHdr = 2`).
+    pub fn handle_activate_dedicated_bearer(
+        &mut self,
+        wire_nas: &[u8],
+    ) -> Result<(Ebi, Bytes), SimEnbError> {
+        let sec = self
+            .nas_sec
+            .as_mut()
+            .ok_or(SimEnbError::SecurityContextNotReady)?;
+
+        let unprotected = sec.unprotect_dl(wire_nas)?;
+        if unprotected.security_header != SecurityHeaderType::IntegrityProtectedAndCiphered
+            || !unprotected.mac_verified
+        {
+            return Err(SimEnbError::UnexpectedNas {
+                expected: "Protected ActivateDedicatedEpsBearerContextRequest (SecHdr=2)"
+                    .to_string(),
+                actual: format!("{:?}", unprotected.security_header),
+            });
+        }
+
+        let req = match unprotected.pdu {
+            PlainNasMessage::Esm(EsmMessage::ActivateDedicatedEpsBearerContextRequest(req)) => req,
+            other => {
+                return Err(SimEnbError::UnexpectedNas {
+                    expected: "EsmMessage::ActivateDedicatedEpsBearerContextRequest".to_string(),
+                    actual: format!("{other:?}"),
+                });
+            }
+        };
+
+        let ebi = Ebi::new(req.ebi)?;
+        let linked_ebi = Ebi::new(req.linked_ebi)?;
+
+        let entry = self.dedicated_bearers.entry(ebi).or_insert(SimBearer {
+            ebi,
+            linked_ebi,
+            qci: Some(req.eps_qos.qci),
+            local_dl_teid: None,
+            mme_ul_addr: None,
+            mme_ul_teid: None,
+        });
+        entry.linked_ebi = linked_ebi;
+        entry.qci = Some(req.eps_qos.qci);
+
+        let accept_plain = EsmMessage::ActivateDedicatedEpsBearerContextAccept(
+            ActivateDedicatedEpsBearerContextAccept {
+                ebi: ebi.value(),
+                pti: 0,
+                pco: None,
+                epco: None,
+            },
+        )
+        .encode()?;
+
+        let protected = sec.protect_ul(
+            SecurityHeaderType::IntegrityProtectedAndCiphered,
+            &accept_plain,
+        )?;
+        Ok((ebi, protected))
+    }
+
+    /// Processes a Downlink `Deactivate EPS Bearer Context Request` (`SecHdr = 2`):
+    /// - Verifies MAC-I and decrypts using `self.nas_sec`.
+    /// - Removes the bearer from `self.dedicated_bearers` (if present).
+    /// - Returns `(ebi, encrypted DeactivateEpsBearerContextAccept)` (`SecHdr = 2`).
+    pub fn handle_deactivate_bearer(
+        &mut self,
+        wire_nas: &[u8],
+    ) -> Result<(Ebi, Bytes), SimEnbError> {
+        let sec = self
+            .nas_sec
+            .as_mut()
+            .ok_or(SimEnbError::SecurityContextNotReady)?;
+
+        let unprotected = sec.unprotect_dl(wire_nas)?;
+        if unprotected.security_header != SecurityHeaderType::IntegrityProtectedAndCiphered
+            || !unprotected.mac_verified
+        {
+            return Err(SimEnbError::UnexpectedNas {
+                expected: "Protected DeactivateEpsBearerContextRequest (SecHdr=2)".to_string(),
+                actual: format!("{:?}", unprotected.security_header),
+            });
+        }
+
+        let req = match unprotected.pdu {
+            PlainNasMessage::Esm(EsmMessage::DeactivateEpsBearerContextRequest(req)) => req,
+            other => {
+                return Err(SimEnbError::UnexpectedNas {
+                    expected: "EsmMessage::DeactivateEpsBearerContextRequest".to_string(),
+                    actual: format!("{other:?}"),
+                });
+            }
+        };
+
+        let ebi = Ebi::new(req.ebi)?;
+        self.dedicated_bearers.remove(&ebi);
+
+        let accept_plain =
+            EsmMessage::DeactivateEpsBearerContextAccept(DeactivateEpsBearerContextAccept {
+                ebi: ebi.value(),
+                pti: 0,
+                pco: None,
+                epco: None,
+            })
+            .encode()?;
+
+        let protected = sec.protect_ul(
+            SecurityHeaderType::IntegrityProtectedAndCiphered,
+            &accept_plain,
+        )?;
+        Ok((ebi, protected))
     }
 }
 
