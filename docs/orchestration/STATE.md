@@ -86,3 +86,14 @@
 - `crates/mme-api/src/routes.rs` 按需补齐实验室可选路由：`PATCH /api/v1/traffic/flows/:flow_id`、`POST/DELETE /api/v1/ues/:imsi/bearers`、`POST /api/v1/enbs/:enb_id/disconnect`。
 - `crates/mme-cli/src/main.rs` `--sctp-backend udp-encap` 同步更新 `GET /api/v1/health` 返回的 `sctp_backend` 字符串。
 - 实网 Linux/Windows 物理机直连真实 4G/5G NSA 基站时，按需对接 `lksctp` cmsg 绑定（Linux）或 Npcap L2 虚拟业务 IP（Windows）与 1~5 Gbps 多核实测压测。
+
+---
+
+## 6. Web 网管控制台商业化重构与双通道容错（DONE — 2026-12-12）
+
+- **设计规范**：[docs/requirements/09-webui-nms-redesign.md](../requirements/09-webui-nms-redesign.md)
+- **编排与对抗台账**：[docs/orchestration/WEBUI_REFACTOR_STATE.md](./WEBUI_REFACTOR_STATE.md)
+- **核心交付**：
+  - 零外部依赖（4 静态文件单二进制内嵌）全面重构为**素雅、简洁、大气、专业商业风格**的电信核心网网管（左侧可折叠分组导航 + 52px 精简顶栏 + 全局 WS/HTTP 轮询/PCAPNG/Fault 状态胶囊 + 8 个职责单一视图 + 右侧滑出详情抽屉 + 商业确认弹窗 + SVG 拓扑 + HiDPI 吞吐图 + 三标签信令检视器 + 可视化 EEA/EIA 安全优先级排序），补齐 eNB ConfigUpdate/Overload、UE 单承载修改/释放与 ContextModification 前端交互。
+  - `mme-core`/`mme-api` 新增 512 条有界信令历史环形缓冲与 `GET /api/v1/events`（`since_seq`/`limit`/`topics`/`imsi`/`enb_id`），前端具备冷启动历史回填与 WS 受阻时信令/S1-U 吞吐曲线自动降级 HTTP 轮询容错能力。
+- **对抗验收与回归**：经独立代码对抗审计（清零 `AUD-01`..`AUD-15`）+ 真实运行态浏览器 8 视图 × 明暗双主题 × 中英双语及 HTTP-only 代理阻断 WS 降级走查（清零 `BRW-01`..`BRW-06` 与 `LIVE-01`..`LIVE-03`，0 JS/控制台报错）+ 全量端到端维护与回归（`web-check` 508 对称键 PASS、`cargo test --workspace` **238/238 PASS**、`mme-core`/`mme-api` clippy 0 warnings、真机 `system_test_webui_api.py` **24/24 PASS**）。

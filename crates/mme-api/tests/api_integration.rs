@@ -352,6 +352,77 @@ impl MiniWsClient {
     }
 }
 
+fn find_hardcoded_hex_outside_theme_blocks(css: &str) -> Vec<(usize, String)> {
+    let mut violations = Vec::new();
+    let mut in_theme_block = false;
+    let mut brace_depth: i32 = 0;
+    let mut in_comment = false;
+
+    for (idx, raw_line) in css.lines().enumerate() {
+        // Strip CSS block comments (/* ... */), supporting multi-line comments
+        let mut line = String::with_capacity(raw_line.len());
+        let bytes = raw_line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if in_comment {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_comment = true;
+                i += 2;
+            } else {
+                line.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+
+        if line.contains(":root") || line.contains("[data-theme") {
+            in_theme_block = true;
+        }
+        if in_theme_block {
+            for ch in line.chars() {
+                if ch == '{' {
+                    brace_depth += 1;
+                } else if ch == '}' {
+                    brace_depth -= 1;
+                }
+            }
+            if brace_depth <= 0 && line.contains('}') {
+                in_theme_block = false;
+                brace_depth = 0;
+            }
+            continue;
+        }
+
+        let b = line.as_bytes();
+        let mut j = 0;
+        while j < b.len() {
+            if b[j] == b'#' {
+                let start = j + 1;
+                let mut end = start;
+                while end < b.len() && b[end].is_ascii_hexdigit() {
+                    end += 1;
+                }
+                let hex_len = end - start;
+                let next_is_ident =
+                    end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_' || b[end] == b'-');
+                if matches!(hex_len, 3 | 4 | 6 | 8) && !next_is_ident {
+                    violations.push((idx + 1, raw_line.trim().to_string()));
+                    break;
+                }
+                j = end;
+            } else {
+                j += 1;
+            }
+        }
+    }
+    violations
+}
+
 #[tokio::test]
 async fn rest_api_pcap_metrics_webui_traffic_and_ws_events_end_to_end() {
     let tmp = TempDirGuard::new("full");
@@ -688,6 +759,25 @@ async fn rest_api_pcap_metrics_webui_traffic_and_ws_events_end_to_end() {
         i18n_pos < app_pos,
         "/assets/i18n.js must be loaded before /assets/app.js"
     );
+    // Commercial NMS shell structural invariants: all 8 views + global drawer + confirm modal
+    for required_id in [
+        "view-dashboard",
+        "view-enbs",
+        "view-ues",
+        "view-signaling",
+        "view-traffic",
+        "view-faults",
+        "view-subscribers",
+        "view-config",
+        "drawer-panel",
+        "confirm-modal",
+    ] {
+        let needle = format!("id=\"{required_id}\"");
+        assert!(
+            html_text.contains(&needle),
+            "index.html missing required NMS container {needle}"
+        );
+    }
 
     let ui_i18n = http_request(api_addr, "GET", "/assets/i18n.js", None).await;
     assert_eq!(ui_i18n.status, 200);
@@ -711,6 +801,12 @@ async fn rest_api_pcap_metrics_webui_traffic_and_ws_events_end_to_end() {
     assert!(js_text.contains("/disconnect"));
     assert!(js_text.contains("/bearers"));
     assert!(js_text.contains("data-flow-rate-apply"));
+    for control_endpoint in ["/config-update", "/overload", "/modify-context"] {
+        assert!(
+            js_text.contains(control_endpoint),
+            "app.js missing backend control endpoint {control_endpoint}"
+        );
+    }
 
     let ui_css = http_request(api_addr, "GET", "/assets/style.css", None).await;
     assert_eq!(ui_css.status, 200);
@@ -718,6 +814,11 @@ async fn rest_api_pcap_metrics_webui_traffic_and_ws_events_end_to_end() {
     assert!(css_text.contains(":root"));
     assert!(css_text.contains("[data-theme=\"dark\"]"));
     assert!(css_text.contains("[data-theme=\"light\"]"));
+    let bad_hex_lines = find_hardcoded_hex_outside_theme_blocks(&css_text);
+    assert!(
+        bad_hex_lines.is_empty(),
+        "style.css contains hardcoded hex colors outside theme variable blocks: {bad_hex_lines:?}"
+    );
 
     // 8. Live WebSocket /api/v1/ws/events receiving real broadcast SignalingEvent from S1Setup
     let mut ws = MiniWsClient::connect(api_addr, "/api/v1/ws/events?topics=all").await;
@@ -1657,5 +1758,236 @@ async fn json_rejection_returns_structured_json_error_envelopes() {
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), api_handle).await;
+    gtpu.shutdown().await;
+}
+
+#[tokio::test]
+async fn events_history_endpoint_buffers_and_filters_without_ws_subscriber() {
+    let tmp = TempDirGuard::new("events-history");
+    let cfg = build_test_config(&tmp.path);
+    let gtpu = Arc::new(
+        GtpuUserPlane::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind gtpu"),
+    );
+    let sub = sample_subscriber("001010000000001");
+    let engine = MmeEngine::new(cfg, vec![sub.clone()], Arc::clone(&gtpu)).expect("new engine");
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (api_addr, api_handle) = spawn_api_server(
+        Arc::clone(&engine),
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        false,
+        shutdown_rx.clone(),
+    )
+    .await
+    .expect("spawn api server");
+
+    // Deliberately connect NO WebSocket client before eNB setup and UE attach.
+    let hub = Arc::new(MemoryHub::new());
+    let mme_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 36412));
+    let enb_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 43001));
+    let sctp_cfg = UserspaceSctpConfig::default();
+    let listener =
+        UserspaceSctpListener::bind(hub.bind(mme_addr), sctp_cfg.clone()).expect("listener");
+
+    let serve_engine = Arc::clone(&engine);
+    let sctp_shutdown = shutdown_rx.clone();
+    let sctp_task = tokio::spawn(async move {
+        let _ = serve_engine
+            .serve_listener(Box::new(listener), sctp_shutdown)
+            .await;
+    });
+
+    let enb = UserspaceSctpClient::connect(hub.bind(enb_addr), mme_addr, sctp_cfg)
+        .await
+        .expect("enb connect");
+    let plmn = PlmnId::parse("001", "01").expect("plmn");
+    send_s1ap(
+        &enb,
+        0,
+        &S1SetupRequest {
+            global_enb_id: GlobalEnbId {
+                plmn,
+                enb_id: EnbId::Macro(0x00301),
+            },
+            enb_name: Some("HistoryTest-eNB".to_string()),
+            supported_tas: vec![SupportedTaItem {
+                tac: 1,
+                broadcast_plmns: vec![plmn],
+            }],
+            default_paging_drx: PagingDrx::V128,
+        }
+        .to_pdu(),
+    )
+    .await;
+    let _ = S1SetupResponse::from_pdu(&recv_s1ap(&enb).await).expect("S1SetupResponse");
+
+    let tai = Tai::new(plmn, 1);
+    let ecgi = EutranCgi {
+        plmn,
+        cell_id: 0x0030101,
+    };
+    attach_ue_over_sctp(&enb, &sub, 10, tai, ecgi).await;
+    for _ in 0..20 {
+        if engine
+            .get_ue(&sub.imsi)
+            .is_some_and(|u| u.emm_state == mme_core::EmmState::RegisteredConnected)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. GET /api/v1/events returns historical S1Setup + Attach events in ascending seq order
+    let all_resp = http_request(api_addr, "GET", "/api/v1/events", None).await;
+    assert_eq!(all_resp.status, 200, "{}", all_resp.text());
+    let all_json = all_resp.json();
+    assert_eq!(all_json["code"], 0);
+    let all_events: Vec<SignalingEvent> =
+        serde_json::from_value(all_json["data"].clone()).expect("decode SignalingEvent vec");
+    assert!(
+        !all_events.is_empty(),
+        "expected buffered historical signaling events without any WS subscriber"
+    );
+    assert!(
+        all_events.windows(2).all(|w| w[0].seq < w[1].seq),
+        "events must be returned in strictly ascending seq order"
+    );
+    assert!(
+        all_events.iter().any(|ev| {
+            ev.enb_id.as_deref() == Some("0x00301")
+                && ev
+                    .s1ap_procedure
+                    .as_deref()
+                    .is_some_and(|p| p.contains("S1Setup"))
+        }),
+        "expected S1Setup event in historical buffer: {all_events:?}"
+    );
+    assert!(
+        all_events.iter().any(|ev| {
+            ev.imsi.as_deref() == Some("001010000000001")
+                && (ev
+                    .nas_msg
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Attach"))
+                    || ev.summary.contains("Attach"))
+        }),
+        "expected Attach event for IMSI 001010000000001 in historical buffer: {all_events:?}"
+    );
+
+    // 2. ?since_seq=<last> returns empty until a new signaling action occurs
+    let last_seq = all_events.last().expect("non-empty events").seq;
+    let empty_since = http_request(
+        api_addr,
+        "GET",
+        &format!("/api/v1/events?since_seq={last_seq}"),
+        None,
+    )
+    .await;
+    assert_eq!(empty_since.status, 200);
+    let empty_events: Vec<SignalingEvent> =
+        serde_json::from_value(empty_since.json()["data"].clone()).expect("decode empty vec");
+    assert!(
+        empty_events.is_empty(),
+        "expected empty list when polling since_seq={last_seq}, got {empty_events:?}"
+    );
+
+    // Trigger a new action (MME Configuration Update) and verify only newer events appear
+    let cfg_upd =
+        http_request(api_addr, "POST", "/api/v1/enbs/0x00301/config-update", None).await;
+    assert_eq!(cfg_upd.status, 200, "{}", cfg_upd.text());
+    let _ = MmeConfigurationUpdate::from_pdu(&recv_s1ap(&enb).await)
+        .expect("MmeConfigurationUpdate");
+
+    let new_since = http_request(
+        api_addr,
+        "GET",
+        &format!("/api/v1/events?since_seq={last_seq}"),
+        None,
+    )
+    .await;
+    assert_eq!(new_since.status, 200);
+    let newer_events: Vec<SignalingEvent> =
+        serde_json::from_value(new_since.json()["data"].clone()).expect("decode newer vec");
+    assert!(
+        !newer_events.is_empty(),
+        "expected new events after MMEConfigurationUpdate"
+    );
+    assert!(
+        newer_events.iter().all(|ev| ev.seq > last_seq),
+        "all events returned for since_seq={last_seq} must have seq > {last_seq}"
+    );
+    assert!(
+        newer_events.iter().any(|ev| {
+            ev.s1ap_procedure
+                .as_deref()
+                .is_some_and(|p| p.contains("MMEConfigurationUpdate"))
+        }),
+        "expected MMEConfigurationUpdate event in incremental poll: {newer_events:?}"
+    );
+
+    // 3. ?imsi=<imsi> filters accurately (matching IMSI returns only that UE; unknown returns empty)
+    let imsi_resp = http_request(
+        api_addr,
+        "GET",
+        "/api/v1/events?imsi=001010000000001",
+        None,
+    )
+    .await;
+    assert_eq!(imsi_resp.status, 200);
+    let imsi_events: Vec<SignalingEvent> =
+        serde_json::from_value(imsi_resp.json()["data"].clone()).expect("decode imsi vec");
+    assert!(
+        !imsi_events.is_empty(),
+        "expected matching events for attached IMSI"
+    );
+    assert!(
+        imsi_events
+            .iter()
+            .all(|ev| ev.imsi.as_deref() == Some("001010000000001")),
+        "imsi filter must exclude non-matching and eNB-only events"
+    );
+    assert!(
+        imsi_events.len() < all_events.len(),
+        "imsi filter should exclude eNB-only S1Setup events"
+    );
+
+    let other_imsi_resp = http_request(
+        api_addr,
+        "GET",
+        "/api/v1/events?imsi=001019999999999",
+        None,
+    )
+    .await;
+    assert_eq!(other_imsi_resp.status, 200);
+    let other_imsi_events: Vec<SignalingEvent> =
+        serde_json::from_value(other_imsi_resp.json()["data"].clone())
+            .expect("decode unknown imsi vec");
+    assert!(other_imsi_events.is_empty());
+
+    // 4. ?enb_id & ?limit & ?topics reuse EventFilter and keep the latest N in ascending seq order
+    let limited_resp = http_request(
+        api_addr,
+        "GET",
+        "/api/v1/events?enb_id=0X00301&topics=s1ap&limit=2",
+        None,
+    )
+    .await;
+    assert_eq!(limited_resp.status, 200);
+    let limited_events: Vec<SignalingEvent> =
+        serde_json::from_value(limited_resp.json()["data"].clone()).expect("decode limited vec");
+    assert_eq!(limited_events.len(), 2);
+    assert!(limited_events[0].seq < limited_events[1].seq);
+    assert!(limited_events.iter().all(|ev| {
+        ev.enb_id
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case("0x00301"))
+            && ev.topic.eq_ignore_ascii_case("s1ap")
+    }));
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), api_handle).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), sctp_task).await;
     gtpu.shutdown().await;
 }

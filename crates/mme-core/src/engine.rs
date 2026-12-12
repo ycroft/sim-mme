@@ -6,10 +6,10 @@
 //! - Real-time `SignalingEvent` broadcast bus for WebSocket & automated testing.
 //! - Active MME-initiated control actions (Paging, UE Context Release, MT Detach, eNB Reset).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -71,6 +71,8 @@ use crate::hss::LocalHss;
 use crate::ip_pool::IpPool;
 
 const EVENT_BUS_CAPACITY: usize = 4096;
+/// Maximum number of recent [`SignalingEvent`] entries retained in memory for REST history queries.
+pub const RECENT_EVENTS_CAPACITY: usize = 512;
 const OUTBOUND_CMD_CAPACITY: usize = 512;
 const END_MARKER_BURST_COUNT: usize = 2;
 const MAX_RESYNC_ATTEMPTS: u8 = 3;
@@ -103,6 +105,7 @@ pub struct MmeEngine {
     faults: Arc<FaultEngine>,
     pcap: Arc<PcapSessionManager>,
     events_tx: broadcast::Sender<SignalingEvent>,
+    recent_events: Mutex<VecDeque<SignalingEvent>>,
     event_seq: AtomicU64,
     next_assoc_id: AtomicU64,
     next_mme_ue_id: AtomicU32,
@@ -166,6 +169,7 @@ impl MmeEngine {
             faults,
             pcap,
             events_tx,
+            recent_events: Mutex::new(VecDeque::with_capacity(RECENT_EVENTS_CAPACITY)),
             event_seq: AtomicU64::new(1),
             next_assoc_id: AtomicU64::new(1),
             next_mme_ue_id: AtomicU32::new(1),
@@ -215,6 +219,24 @@ impl MmeEngine {
     /// Subscribes to the real-time [`SignalingEvent`] broadcast channel.
     pub fn subscribe_events(&self) -> broadcast::Receiver<SignalingEvent> {
         self.events_tx.subscribe()
+    }
+
+    /// Returns buffered recent [`SignalingEvent`] entries with `seq > since_seq.unwrap_or(0)`
+    /// in ascending `seq` order, capped to the most recent `limit.min(RECENT_EVENTS_CAPACITY)`.
+    pub fn recent_events(&self, since_seq: Option<u64>, limit: usize) -> Vec<SignalingEvent> {
+        let cap = limit.min(RECENT_EVENTS_CAPACITY);
+        if cap == 0 {
+            return Vec::new();
+        }
+        let min_seq = since_seq.unwrap_or(0);
+        let buf = self.recent_events.lock().unwrap_or_else(|e| e.into_inner());
+        let matching_count = buf.iter().filter(|ev| ev.seq > min_seq).count();
+        let skip = matching_count.saturating_sub(cap);
+        buf.iter()
+            .filter(|ev| ev.seq > min_seq)
+            .skip(skip)
+            .cloned()
+            .collect()
     }
 
     /// Lists summaries of all registered eNB associations sorted by `enb_id`.
@@ -5732,8 +5754,15 @@ impl MmeEngine {
     }
 
     fn emit_event(&self, mut event: SignalingEvent) {
-        event.seq = self.event_seq.fetch_add(1, Ordering::Relaxed);
-        event.timestamp_ns = current_timestamp_ns();
+        {
+            let mut buf = self.recent_events.lock().unwrap_or_else(|e| e.into_inner());
+            event.seq = self.event_seq.fetch_add(1, Ordering::Relaxed);
+            event.timestamp_ns = current_timestamp_ns();
+            while buf.len() >= RECENT_EVENTS_CAPACITY {
+                buf.pop_front();
+            }
+            buf.push_back(event.clone());
+        }
         let _ = self.events_tx.send(event);
     }
 
@@ -6948,6 +6977,79 @@ file = "config/subscribers.csv"
 
         let _ = shutdown_tx.send(true);
         let _ = serve_task.await;
+        gtpu.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn recent_events_ring_buffer_eviction_and_querying() {
+        use super::{RECENT_EVENTS_CAPACITY, SignalingEvent};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mme-engine-ringbuf-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        let gtpu = Arc::new(
+            GtpuUserPlane::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind gtpu"),
+        );
+        let engine = MmeEngine::new(
+            make_engine_config(&tmp_dir, "off"),
+            vec![],
+            Arc::clone(&gtpu),
+        )
+        .expect("new engine");
+
+        assert!(engine.recent_events(None, 100).is_empty());
+
+        let total = RECENT_EVENTS_CAPACITY + 25;
+        for idx in 0..total {
+            engine.emit_event(SignalingEvent {
+                seq: 0,
+                timestamp_ns: 0,
+                topic: "s1ap".to_string(),
+                direction: "UL".to_string(),
+                layer: "S1AP".to_string(),
+                enb_id: Some("0x00101".to_string()),
+                imsi: None,
+                mme_ue_s1ap_id: None,
+                enb_ue_s1ap_id: None,
+                s1ap_procedure: Some("S1SetupRequest".to_string()),
+                nas_msg: None,
+                summary: format!("event-{idx}"),
+                fault_applied: None,
+                raw_hex: None,
+            });
+        }
+
+        // limit == 0 returns empty
+        assert!(engine.recent_events(None, 0).is_empty());
+
+        // Capped to RECENT_EVENTS_CAPACITY with oldest 25 evicted, strictly ascending seq
+        let all = engine.recent_events(None, 1000);
+        assert_eq!(all.len(), RECENT_EVENTS_CAPACITY);
+        assert_eq!(all[0].seq, 26);
+        assert_eq!(all[RECENT_EVENTS_CAPACITY - 1].seq, total as u64);
+        assert!(all.windows(2).all(|w| w[0].seq < w[1].seq));
+
+        // limit smaller than buffer returns the most recent entries in ascending order
+        let tail = engine.recent_events(None, 5);
+        let tail_seqs: Vec<u64> = tail.iter().map(|e| e.seq).collect();
+        let expected_tail: Vec<u64> = ((total as u64 - 4)..=(total as u64)).collect();
+        assert_eq!(tail_seqs, expected_tail);
+
+        // since_seq returns only strictly newer events
+        let newer = engine.recent_events(Some(total as u64 - 3), 100);
+        let newer_seqs: Vec<u64> = newer.iter().map(|e| e.seq).collect();
+        assert_eq!(
+            newer_seqs,
+            vec![total as u64 - 2, total as u64 - 1, total as u64]
+        );
+        assert!(engine.recent_events(Some(total as u64), 100).is_empty());
+
         gtpu.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

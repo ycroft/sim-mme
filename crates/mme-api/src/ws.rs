@@ -38,7 +38,7 @@ struct TrafficTelemetryMessage {
     flows: Vec<FlowStatsSnapshot>,
 }
 
-struct EventFilter {
+pub(crate) struct EventFilter {
     topics: Option<HashSet<String>>,
     include_traffic: bool,
     imsi: Option<String>,
@@ -46,7 +46,7 @@ struct EventFilter {
 }
 
 impl EventFilter {
-    fn from_query(query: WsEventsQuery) -> Self {
+    pub(crate) fn from_query(query: WsEventsQuery) -> Self {
         let parsed_topics: Option<HashSet<String>> = query.topics.and_then(|raw| {
             let set: HashSet<String> = raw
                 .split(',')
@@ -81,7 +81,7 @@ impl EventFilter {
         }
     }
 
-    fn matches_signaling(&self, ev: &SignalingEvent) -> bool {
+    pub(crate) fn matches_signaling(&self, ev: &SignalingEvent) -> bool {
         if let Some(ref set) = self.topics {
             if !set.contains("all") && !set.contains("*") {
                 let ev_topic = ev.topic.to_ascii_lowercase();

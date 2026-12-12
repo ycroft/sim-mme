@@ -15,7 +15,8 @@ use mme_common::{
     AuthAlgorithm, CipheringAlgorithm, Ebi, Imsi, IntegrityAlgorithm, MmeConfig, Qci,
     SecurityConfig, SubscriberRecord, Teid,
 };
-use mme_core::{EmmState, EnbState, EnbSummary, MmeEngine, UeSummary};
+use mme_core::engine::RECENT_EVENTS_CAPACITY;
+use mme_core::{EmmState, EnbState, EnbSummary, MmeEngine, SignalingEvent, UeSummary};
 use mme_fault::{FaultRule, FaultRuleStatus};
 use mme_gtpu::{FlowStatsSnapshot, RateMode, TrafficFlowConfig, TrafficProtocol};
 use mme_nas::EmmCause;
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ApiJson, ApiResponse, ApiResult, OptionalApiJson};
 use crate::metrics::metrics_handler;
-use crate::ws::ws_events_handler;
+use crate::ws::{ws_events_handler, EventFilter, WsEventsQuery};
 
 const WEB_INDEX_HTML: &str = include_str!("../../../web/index.html");
 const WEB_I18N_JS: &str = include_str!("../../../web/i18n.js");
@@ -123,7 +124,8 @@ pub fn build_router(engine: Arc<MmeEngine>, enable_web_ui: bool) -> Router {
             "/api/v1/pcap/sessions/:id/download",
             get(download_pcap_session),
         )
-        // WebSocket Event Stream
+        // Signaling Event History & WebSocket Event Stream
+        .route("/api/v1/events", get(list_events))
         .route("/api/v1/ws/events", get(ws_events_handler))
         // Prometheus Metrics
         .route("/metrics", get(metrics_handler));
@@ -1182,6 +1184,61 @@ async fn download_pcap_session(
     }
 
     Ok((StatusCode::OK, headers, raw))
+}
+
+// ============================================================================
+// Signaling Event History Handler
+// ============================================================================
+
+const DEFAULT_EVENTS_LIMIT: usize = 300;
+
+/// Query parameters for `GET /api/v1/events`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ListEventsQuery {
+    /// Only return events with `seq > since_seq`.
+    #[serde(default)]
+    pub since_seq: Option<u64>,
+    /// Maximum number of matching events to return (default `300`, clamped to `1..=512`).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Comma-separated topic filter (e.g., `signaling,fsm,fault` or `all`).
+    #[serde(default)]
+    pub topics: Option<String>,
+    /// Optional exact IMSI filter.
+    #[serde(default)]
+    pub imsi: Option<String>,
+    /// Optional case-insensitive eNB ID filter (e.g., `0x00102`).
+    #[serde(default)]
+    pub enb_id: Option<String>,
+}
+
+async fn list_events(
+    State(state): State<AppState>,
+    Query(query): Query<ListEventsQuery>,
+) -> Json<ApiResponse<Vec<SignalingEvent>>> {
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_EVENTS_LIMIT)
+        .clamp(1, RECENT_EVENTS_CAPACITY);
+    let filter = EventFilter::from_query(WsEventsQuery {
+        topics: query.topics,
+        imsi: query.imsi,
+        enb_id: query.enb_id,
+    });
+
+    let mut events: Vec<SignalingEvent> = state
+        .engine
+        .recent_events(query.since_seq, RECENT_EVENTS_CAPACITY)
+        .into_iter()
+        .filter(|ev| filter.matches_signaling(ev))
+        .collect();
+
+    if events.len() > limit {
+        let drain_end = events.len() - limit;
+        events.drain(..drain_end);
+    }
+
+    ApiResponse::ok(events)
 }
 
 // ============================================================================

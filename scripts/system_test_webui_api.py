@@ -48,7 +48,7 @@ DEFAULT_IMSI = "001010000000001"
 DEFAULT_K = "465b5ce8b199b49faa5f0a2ee238a6bc"
 DEFAULT_OPC = "cd63cb71954a9f4e48a5994e37a02baf"
 
-# Exact FAULT_PRESETS copied verbatim from web/app.js lines 1056-1107
+# Exact FAULT_PRESETS copied verbatim from web/app.js lines 38-90
 WEB_APP_FAULT_PRESETS: dict[str, dict[str, Any]] = {
     "auth_bad_mac": {
         "id": "preset-auth-bad-mac",
@@ -81,6 +81,7 @@ WEB_APP_FAULT_PRESETS: dict[str, dict[str, Any]] = {
         "hook_point": "dl_typed_s1ap",
         "matcher": {"s1ap_procedure_code": 50},
         "actions": [
+            {"type": "remove_s1ap_ie", "ie_id": 203},
             {"type": "replace_s1ap_cause", "cause": {"RadioNetwork": "RadioResourcesNotAvailable"}},
         ],
     },
@@ -399,10 +400,11 @@ async def run_all_tests() -> list[CaseResult]:
             print(f"[INFO] MME server healthy on {API_BASE}: {health.get('data')}")
 
             # ==================================================================
-            # ST-UI-01: Embedded Web UI Assets + /metrics
+            # ST-UI-01: Embedded Web UI Assets + Commercial NMS Invariants + /metrics
             # ==================================================================
             ui01_findings: list[str] = []
             ui01_checks: dict[str, Any] = {}
+            asset_texts: dict[str, str] = {}
             asset_specs = [
                 ("/", "text/html"),
                 ("/assets/i18n.js", "javascript"),
@@ -414,6 +416,7 @@ async def run_all_tests() -> list[CaseResult]:
                 resp = await client.get(f"{API_BASE}{path}")
                 ct = resp.headers.get("content-type", "")
                 ok = resp.status_code == 200 and expected_ct in ct and len(resp.content) > 0
+                asset_texts[path] = resp.text
                 ui01_checks[path] = {
                     "status": resp.status_code,
                     "content_type": ct,
@@ -425,8 +428,65 @@ async def run_all_tests() -> list[CaseResult]:
                         f"GET {path} failed: status={resp.status_code}, content-type={ct!r}, bytes={len(resp.content)}"
                     )
 
+            # Commercial NMS shell structural invariants on GET /
+            html_text = asset_texts.get("/", "")
+            required_nms_ids = (
+                "view-dashboard",
+                "view-enbs",
+                "view-ues",
+                "view-signaling",
+                "view-traffic",
+                "view-faults",
+                "view-subscribers",
+                "view-config",
+                "drawer-panel",
+                "confirm-modal",
+            )
+            missing_nms_ids = [nid for nid in required_nms_ids if f'id="{nid}"' not in html_text]
+            ui01_checks["nms_required_ids_present"] = len(required_nms_ids) - len(missing_nms_ids)
+            if missing_nms_ids:
+                ui01_findings.append(f"GET / missing required NMS DOM IDs: {missing_nms_ids}")
+
+            # Verify new backend control & signaling history endpoints are wired in web/app.js
+            app_js_text = asset_texts.get("/assets/app.js", "")
+            required_ctrl_endpoints = (
+                "/config-update",
+                "/overload",
+                "/modify-context",
+                "/api/v1/events",
+            )
+            missing_ctrl_endpoints = [ep for ep in required_ctrl_endpoints if ep not in app_js_text]
+            ui01_checks["control_endpoints_wired"] = len(required_ctrl_endpoints) - len(missing_ctrl_endpoints)
+            ui01_checks["events_endpoint_wired"] = "/api/v1/events" in app_js_text
+            if missing_ctrl_endpoints:
+                ui01_findings.append(f"/assets/app.js missing backend control endpoints: {missing_ctrl_endpoints}")
+
+            # Verify web/style.css contains zero hardcoded hex colors outside theme variable blocks
+            style_css_text = asset_texts.get("/assets/style.css", "")
+            in_theme_block = False
+            brace_depth = 0
+            hardcoded_hex_lines: list[tuple[int, list[str]]] = []
+            for lineno, raw_line in enumerate(style_css_text.splitlines(), 1):
+                cleaned = re.sub(r"/\*.*?\*/", "", raw_line)
+                if re.search(r"(:root|\[data-theme\s*=)", cleaned):
+                    in_theme_block = True
+                if in_theme_block:
+                    brace_depth += cleaned.count("{") - cleaned.count("}")
+                    if brace_depth <= 0 and "}" in cleaned:
+                        in_theme_block = False
+                        brace_depth = 0
+                    continue
+                hex_hits = re.findall(r"#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-zA-Z_-])", cleaned)
+                if hex_hits:
+                    hardcoded_hex_lines.append((lineno, hex_hits))
+            ui01_checks["style_css_hardcoded_hex_outside_theme"] = len(hardcoded_hex_lines)
+            if hardcoded_hex_lines:
+                ui01_findings.append(
+                    f"/assets/style.css contains hardcoded hex colors outside theme blocks: {hardcoded_hex_lines[:10]}"
+                )
+
             # Also verify static i18n key symmetry (bonus check for ST-UI-02)
-            i18n_js = (await client.get(f"{API_BASE}/assets/i18n.js")).text
+            i18n_js = asset_texts.get("/assets/i18n.js", "")
             zh_block = re.search(r'"zh-CN"\s*:\s*\{(.*?)\n    \},\s*\n\s*"en-US"', i18n_js, re.S)
             en_block = re.search(r'"en-US"\s*:\s*\{(.*?)\n    \},\s*\n\s*\};', i18n_js, re.S)
             if zh_block and en_block:
@@ -442,9 +502,9 @@ async def run_all_tests() -> list[CaseResult]:
             results.append(
                 CaseResult(
                     test_id="ST-UI-01",
-                    title="Web UI Assets (/ /assets/i18n.js /assets/app.js /assets/style.css /metrics)",
+                    title="Web UI Assets, NMS Shell Invariants & /metrics",
                     passed=not ui01_findings,
-                    summary="All 5 embedded Web UI/metrics endpoints returned HTTP 200 with valid Content-Type"
+                    summary="All 5 assets HTTP 200, 8 NMS views + drawer/modal + control endpoints + CSS theme hygiene + i18n parity OK"
                     if not ui01_findings
                     else "; ".join(ui01_findings),
                     details=ui01_checks,
@@ -458,7 +518,7 @@ async def run_all_tests() -> list[CaseResult]:
             ui03_findings: list[str] = []
             ui03_details: dict[str, Any] = {}
 
-            # 1) HSS Add Subscriber form — EXACT web/app.js:800-808 payload (Milenage)
+            # 1) HSS Add Subscriber form — Milenage payload (legacy minimal + refactored drawer fields)
             sub_milenage_payload = {
                 "auth_algo": "milenage",
                 "k": "465b5ce8b199b49faa5f0a2ee238a6bc",
@@ -477,7 +537,7 @@ async def run_all_tests() -> list[CaseResult]:
             else:
                 await client.delete(f"{API_BASE}/api/v1/subscribers/001010000000091")
 
-            # 1b) HSS Add Subscriber form — XOR with default pre-filled #sub-opc from web/index.html:202!
+            # 1b) HSS Add Subscriber form — XOR with default pre-filled #sub-opc from web/index.html:1132
             sub_xor_default_ui = {
                 "auth_algo": "xor",
                 "k": "465b5ce8b199b49faa5f0a2ee238a6bc",
@@ -518,7 +578,34 @@ async def run_all_tests() -> list[CaseResult]:
             else:
                 await client.delete(f"{API_BASE}/api/v1/subscribers/001010000000093")
 
-            # 2) Security order update form — EXACT web/app.js:772 payload
+            # 1d) Exact refactored Subscriber Drawer payload (web/app.js:2789-2802) with default_qci, amf, sqn
+            sub_drawer_milenage = {
+                "auth_algo": "milenage",
+                "k": "465b5ce8b199b49faa5f0a2ee238a6bc",
+                "opc": "e8ed289deba952e4283b54e88e6183ca",
+                "apn": "internet",
+                "default_qci": 9,
+                "amf": "8000",
+                "sqn": 32,
+                "ue_ambr_dl": 5000000000,
+                "ue_ambr_ul": 1000000000,
+                "allow_endc": True,
+            }
+            r_sub_drawer = await client.put(
+                f"{API_BASE}/api/v1/subscribers/001010000000094", json=sub_drawer_milenage
+            )
+            ui03_details["hss_drawer_milenage"] = {
+                "status": r_sub_drawer.status_code,
+                "body": r_sub_drawer.text[:300],
+            }
+            if r_sub_drawer.status_code != 200:
+                ui03_findings.append(
+                    f"Refactored Subscriber Drawer Milenage PUT failed: HTTP {r_sub_drawer.status_code} {r_sub_drawer.text}"
+                )
+            else:
+                await client.delete(f"{API_BASE}/api/v1/subscribers/001010000000094")
+
+            # 2) Security order update form — EXACT web/app.js:2880 payload
             r_sec_eea0 = await client.patch(
                 f"{API_BASE}/api/v1/config/security",
                 json={
@@ -542,7 +629,7 @@ async def run_all_tests() -> list[CaseResult]:
                     f"Security PATCH failed: eea0={r_sec_eea0.status_code}, restore={r_sec_restore.status_code}"
                 )
 
-            # 3) ALL 6 Fault Injection presets from web/app.js:1056-1107
+            # 3) ALL 6 Fault Injection presets from web/app.js:38-90
             ui03_details["fault_presets"] = {}
             for preset_name, preset_payload in WEB_APP_FAULT_PRESETS.items():
                 rf = await client.post(f"{API_BASE}/api/v1/faults", json=preset_payload)
@@ -556,7 +643,7 @@ async def run_all_tests() -> list[CaseResult]:
                         f"HTTP {rf.status_code} {rf.text}"
                     )
                 else:
-                    # Also test toggle PATCH and DELETE just like web/app.js:969 & 982
+                    # Also test toggle PATCH and DELETE just like web/app.js:3216 & 3235
                     rule_id = preset_payload["id"]
                     rt = await client.patch(f"{API_BASE}/api/v1/faults/{rule_id}", json={"enabled": False})
                     rd = await client.delete(f"{API_BASE}/api/v1/faults/{rule_id}")
@@ -566,7 +653,7 @@ async def run_all_tests() -> list[CaseResult]:
                         )
             await client.delete(f"{API_BASE}/api/v1/faults")
 
-            # 4) PCAPNG start (ALL 4 <select id="pcap-gtpu-mode"> values from web/index.html:254-259) + stop + download
+            # 4) PCAPNG start (ALL 4 <select id="pcap-gtpu-mode"> values from web/index.html:501-506) + stop + download
             ui03_details["pcap_modes"] = {}
             for gtpu_mode in ("control_only", "sampled", "all", "off"):
                 rp_start = await client.post(
@@ -954,7 +1041,7 @@ async def run_all_tests() -> list[CaseResult]:
             up01_details: dict[str, Any] = {}
             ws_col.clear()
 
-            # Exact web/app.js:1038-1047 payload for 10 Mbps CBR UDP with echo_loopback=true
+            # Exact web/app.js:2512-2520 payload for 10 Mbps CBR UDP with echo_loopback=true
             tf_payload_10m = {
                 "imsi": DEFAULT_IMSI,
                 "target_ul_teid": None,
@@ -1459,6 +1546,11 @@ async def run_all_tests() -> list[CaseResult]:
                 )
             )
 
+            # Close WebSocket collector BEFORE ST-CP-03/ST-UP-03 so the entire
+            # EN-DC Option 3x attach + tunnel hot-switch runs with ZERO WebSocket open,
+            # proving GET /api/v1/events cold-start ring buffer capture in ST-UI-04b.
+            await ws_col.stop()
+
             # ==================================================================
             # ST-CP-03 (Real EN-DC verification) + ST-UP-03 (EN-DC Tunnel Hot Switch)
             # Use --scenario endc --traffic-ms 2500 so EN-DC triggers at t=2.5s and stays alive 2.5s!
@@ -1538,6 +1630,167 @@ async def run_all_tests() -> list[CaseResult]:
                     else "; ".join(up03_findings),
                     details=up03_details,
                     findings=up03_findings,
+                )
+            )
+
+            # ==================================================================
+            # ST-UI-04b: GET /api/v1/events Historical Backfill, since_seq Delta & IMSI Filter (Zero WS)
+            # ==================================================================
+            ui04b_findings: list[str] = []
+            ui04b_details: dict[str, Any] = {}
+            await asyncio.sleep(0.3)  # Allow p_endc disconnect cleanup events to settle
+
+            r_ev_all = await client.get(f"{API_BASE}/api/v1/events", params={"limit": 512})
+            all_events = r_ev_all.json().get("data", []) if r_ev_all.status_code == 200 else []
+            seqs = [int(e.get("seq", 0)) for e in all_events]
+            strictly_ascending = all(seqs[i] < seqs[i + 1] for i in range(len(seqs) - 1))
+
+            has_s1setup_hist = any(
+                "S1Setup" in str(e.get("s1ap_procedure", "")) and e.get("enb_id") == "0x00140"
+                for e in all_events
+            )
+            has_attach_hist = any(
+                "Attach" in str(e.get("nas_msg", "")) and e.get("imsi") == DEFAULT_IMSI
+                for e in all_events
+            )
+            has_endc_hist = any(
+                (
+                    "ERabModification" in str(e.get("s1ap_procedure", ""))
+                    or "EN-DC" in str(e.get("summary", ""))
+                    or e.get("topic") == "endc"
+                )
+                and (e.get("imsi") == DEFAULT_IMSI or e.get("enb_id") == "0x00140")
+                for e in all_events
+            )
+            last_seq = seqs[-1] if seqs else 0
+
+            ui04b_details["all_status"] = r_ev_all.status_code
+            ui04b_details["all_count"] = len(all_events)
+            ui04b_details["last_seq"] = last_seq
+            ui04b_details["strictly_ascending"] = strictly_ascending
+            ui04b_details["has_s1setup_hist"] = has_s1setup_hist
+            ui04b_details["has_attach_hist"] = has_attach_hist
+            ui04b_details["has_endc_hist"] = has_endc_hist
+
+            if r_ev_all.status_code != 200 or not all_events:
+                ui04b_findings.append(
+                    f"GET /api/v1/events returned status={r_ev_all.status_code}, count={len(all_events)}"
+                )
+            if not strictly_ascending:
+                ui04b_findings.append("GET /api/v1/events sequence numbers are not strictly ascending")
+            if not has_s1setup_hist:
+                ui04b_findings.append("GET /api/v1/events missing historical S1Setup events for EN-DC eNB 0x00140")
+            if not has_attach_hist:
+                ui04b_findings.append(f"GET /api/v1/events missing historical Attach events for IMSI {DEFAULT_IMSI}")
+            if not has_endc_hist:
+                ui04b_findings.append("GET /api/v1/events missing historical EN-DC (ERabModification) events")
+
+            # Verify ?since_seq=<last_seq> returns empty [] while idle (no new control-plane action)
+            r_ev_idle = await client.get(f"{API_BASE}/api/v1/events", params={"since_seq": last_seq})
+            idle_events = r_ev_idle.json().get("data", []) if r_ev_idle.status_code == 200 else None
+            ui04b_details["since_seq_idle_status"] = r_ev_idle.status_code
+            ui04b_details["since_seq_idle_count"] = len(idle_events) if isinstance(idle_events, list) else -1
+            if r_ev_idle.status_code != 200 or idle_events != []:
+                ui04b_findings.append(
+                    f"GET /api/v1/events?since_seq={last_seq} while idle expected [], got status={r_ev_idle.status_code}, count={len(idle_events) if isinstance(idle_events, list) else idle_events}"
+                )
+
+            # Verify ?imsi=<imsi> filters cleanly (and unknown IMSI returns [])
+            r_ev_imsi = await client.get(f"{API_BASE}/api/v1/events", params={"imsi": DEFAULT_IMSI, "limit": 512})
+            imsi_events = r_ev_imsi.json().get("data", []) if r_ev_imsi.status_code == 200 else []
+            imsi_all_match = all(e.get("imsi") == DEFAULT_IMSI for e in imsi_events)
+            r_ev_unknown_imsi = await client.get(f"{API_BASE}/api/v1/events", params={"imsi": "001019999999999"})
+            unknown_imsi_events = (
+                r_ev_unknown_imsi.json().get("data", []) if r_ev_unknown_imsi.status_code == 200 else None
+            )
+            ui04b_details["imsi_filter_count"] = len(imsi_events)
+            ui04b_details["imsi_filter_all_match"] = imsi_all_match
+            ui04b_details["unknown_imsi_count"] = (
+                len(unknown_imsi_events) if isinstance(unknown_imsi_events, list) else -1
+            )
+            if r_ev_imsi.status_code != 200 or not imsi_events:
+                ui04b_findings.append(
+                    f"GET /api/v1/events?imsi={DEFAULT_IMSI} returned status={r_ev_imsi.status_code}, count={len(imsi_events)}"
+                )
+            elif not imsi_all_match:
+                ui04b_findings.append(f"GET /api/v1/events?imsi={DEFAULT_IMSI} returned events for other/null IMSIs")
+            elif len(imsi_events) >= len(all_events):
+                ui04b_findings.append(
+                    f"GET /api/v1/events?imsi={DEFAULT_IMSI} did not filter out non-matching events ({len(imsi_events)} >= {len(all_events)})"
+                )
+            if r_ev_unknown_imsi.status_code != 200 or unknown_imsi_events != []:
+                ui04b_findings.append(
+                    f"GET /api/v1/events?imsi=001019999999999 expected [], got status={r_ev_unknown_imsi.status_code}, data={unknown_imsi_events}"
+                )
+
+            # Trigger a fresh control-plane action with ZERO WebSocket open -> verify ?since_seq=<last_seq> returns strictly newer events
+            delta_imsi = "001010000000002"
+            p_ev_delta = spawn_sim_enb(
+                tracker,
+                scenario="attach",
+                traffic_ms=0,
+                imsi=delta_imsi,
+                enb_id=0x00141,
+                enb_name="SimEnb-EventsDelta",
+            )
+            rc_ev_delta, _out_evd, err_evd = await wait_proc_exit(tracker, p_ev_delta, timeout=15.0)
+            await asyncio.sleep(0.25)
+
+            r_ev_delta = await client.get(f"{API_BASE}/api/v1/events", params={"since_seq": last_seq})
+            delta_events = r_ev_delta.json().get("data", []) if r_ev_delta.status_code == 200 else []
+            delta_all_newer = all(int(e.get("seq", 0)) > last_seq for e in delta_events)
+            delta_has_new_enb = any(e.get("enb_id") == "0x00141" for e in delta_events)
+
+            r_ev_delta_imsi = await client.get(
+                f"{API_BASE}/api/v1/events",
+                params={"since_seq": last_seq, "imsi": delta_imsi},
+            )
+            delta_imsi_events = r_ev_delta_imsi.json().get("data", []) if r_ev_delta_imsi.status_code == 200 else []
+            delta_imsi_clean = all(
+                int(e.get("seq", 0)) > last_seq and e.get("imsi") == delta_imsi for e in delta_imsi_events
+            )
+            new_last_seq = max((int(e.get("seq", 0)) for e in delta_events), default=last_seq)
+            r_ev_idle2 = await client.get(f"{API_BASE}/api/v1/events", params={"since_seq": new_last_seq})
+            idle2_events = r_ev_idle2.json().get("data", []) if r_ev_idle2.status_code == 200 else None
+
+            ui04b_details["delta_sim_enb_rc"] = rc_ev_delta
+            ui04b_details["delta_count"] = len(delta_events)
+            ui04b_details["delta_all_strictly_newer"] = delta_all_newer
+            ui04b_details["delta_has_new_enb"] = delta_has_new_enb
+            ui04b_details["delta_imsi_count"] = len(delta_imsi_events)
+            ui04b_details["delta_imsi_clean"] = delta_imsi_clean
+            ui04b_details["new_last_seq"] = new_last_seq
+            ui04b_details["since_seq_idle2_count"] = len(idle2_events) if isinstance(idle2_events, list) else -1
+
+            if rc_ev_delta != 0:
+                ui04b_findings.append(f"Delta attach sim-enb exited rc={rc_ev_delta}: {err_evd.strip()[:150]}")
+            if r_ev_delta.status_code != 200 or not delta_events:
+                ui04b_findings.append(
+                    f"GET /api/v1/events?since_seq={last_seq} after new attach expected >0 events, got status={r_ev_delta.status_code}, count={len(delta_events)}"
+                )
+            elif not delta_all_newer:
+                ui04b_findings.append(f"GET /api/v1/events?since_seq={last_seq} returned events with seq <= {last_seq}")
+            if not delta_has_new_enb:
+                ui04b_findings.append("Delta events missing signaling for new eNB 0x00141")
+            if r_ev_delta_imsi.status_code != 200 or not delta_imsi_events or not delta_imsi_clean:
+                ui04b_findings.append(
+                    f"GET /api/v1/events?since_seq={last_seq}&imsi={delta_imsi} failed clean filter: status={r_ev_delta_imsi.status_code}, count={len(delta_imsi_events)}, clean={delta_imsi_clean}"
+                )
+            if r_ev_idle2.status_code != 200 or idle2_events != []:
+                ui04b_findings.append(
+                    f"GET /api/v1/events?since_seq={new_last_seq} after settle expected [], got {idle2_events}"
+                )
+
+            results.append(
+                CaseResult(
+                    test_id="ST-UI-04b",
+                    title="GET /api/v1/events Historical S1Setup/Attach/EN-DC Backfill, since_seq Delta & IMSI Filter (Zero WS)",
+                    passed=not ui04b_findings,
+                    summary=f"Zero-WS backfill returned {len(all_events)} events (S1Setup/Attach/EN-DC OK), since_seq idle=[], delta=+{len(delta_events)} strictly newer, imsi filter={len(imsi_events)}/{len(delta_imsi_events)} clean"
+                    if not ui04b_findings
+                    else "; ".join(ui04b_findings),
+                    details=ui04b_details,
+                    findings=ui04b_findings,
                 )
             )
 
@@ -1852,8 +2105,6 @@ async def run_all_tests() -> list[CaseResult]:
                     findings=fi04_findings,
                 )
             )
-
-            await ws_col.stop()
 
             # ==================================================================
             # ST-UI-01b: Verify --web-ui false returns 404 for Web UI assets
