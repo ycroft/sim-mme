@@ -807,6 +807,19 @@ html[data-sidebar="collapsed"] .sidebar-footer {
   color: var(--text-muted);
 }
 
+.card-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+
+.card-header-actions .input-search {
+  width: 200px;
+  flex-shrink: 0;
+}
+
 .card-body {
   padding: 18px 20px;
 }
@@ -1178,9 +1191,7 @@ td.num {
 }
 
 #view-ues table th,
-#view-ues table td,
-#view-traffic table th,
-#view-traffic table td {
+#view-ues table td {
   padding: 9px 10px;
 }
 
@@ -1419,6 +1430,30 @@ td.empty {
 
 .btn-link:hover {
   background: var(--accent-soft);
+}
+
+.link-mono {
+  display: inline-flex;
+  align-items: center;
+  background: transparent;
+  border: none;
+  padding: 1px 4px;
+  margin: -1px -4px;
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.link-mono:hover {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  text-decoration: underline;
 }
 
 .btn-row {
@@ -1971,6 +2006,112 @@ textarea {
   width: 100%;
 }
 
+/* Enriched 9-Column S1-U Active Flows Table */
+.table-flows {
+  font-size: 12px;
+}
+
+.table-flows th,
+.table-flows td {
+  padding: 8px 6px;
+}
+
+.table-flows th {
+  font-size: 11px;
+}
+
+.table-flows th:first-child,
+.table-flows td:first-child {
+  padding-left: 12px;
+}
+
+.table-flows th:last-child,
+.table-flows td:last-child {
+  padding-right: 12px;
+}
+
+.table-flows td.flow-target-cell {
+  white-space: normal;
+  min-width: 185px;
+}
+
+.table-flows .inline-rate-edit {
+  gap: 4px;
+  justify-content: flex-end;
+}
+
+.table-flows .input-rate {
+  width: 56px;
+  padding: 0 5px;
+}
+
+.table-flows .btn-xs {
+  padding: 0 7px;
+}
+
+.flow-cell-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.flow-mode-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+
+.flow-target-primary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+.flow-target-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  line-height: 1.35;
+}
+
+.flow-meta-sep {
+  opacity: 0.5;
+}
+
+.badge-compact {
+  padding: 0 6px;
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.flow-rate-dl {
+  color: var(--chart-dl);
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.flow-rate-ul {
+  color: var(--chart-ul);
+  font-weight: 500;
+  font-size: 11.5px;
+}
+
+.flow-kv-tag {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-right: 3px;
+}
+
 /* ============================================================================
  * View 6: Fault Injection Banner & 4-Layer Preset Catalog
  * ============================================================================ */
@@ -2195,8 +2336,14 @@ textarea {
 }
 
 /* ============================================================================
- * Slide-Over Detail Drawer System (520px)
+ * Slide-Over Detail Drawer System (Resizable + Commercial Tabbed Layout)
  * ============================================================================ */
+
+body.drawer-resizing {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: col-resize !important;
+}
 
 .drawer-backdrop {
   position: fixed;
@@ -2206,12 +2353,14 @@ textarea {
 }
 
 .drawer-panel {
+  --drawer-width: 560px;
   position: fixed;
   top: 0;
   right: 0;
   bottom: 0;
-  width: 520px;
-  max-width: 95vw;
+  width: var(--drawer-width, 560px);
+  min-width: 420px;
+  max-width: min(960px, 92vw);
   background: var(--bg-surface);
   border-left: 1px solid var(--border);
   box-shadow: var(--shadow-drawer);
@@ -2219,10 +2368,65 @@ textarea {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  transition: width 0.16s ease;
+}
+
+.drawer-panel.resizing {
+  transition: none;
+}
+
+.drawer-resize-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 8px;
+  cursor: col-resize;
+  z-index: 5;
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  outline: none;
+}
+
+.drawer-resize-handle::before {
+  content: "";
+  width: 2px;
+  height: 44px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  opacity: 0.45;
+  transition: background-color 0.14s ease, height 0.14s ease, opacity 0.14s ease;
+}
+
+.drawer-resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 2px;
+  background: transparent;
+  transition: background-color 0.14s ease;
+}
+
+.drawer-resize-handle:hover::before,
+.drawer-resize-handle:focus-visible::before,
+.drawer-panel.resizing .drawer-resize-handle::before {
+  background: var(--accent);
+  height: 76px;
+  opacity: 1;
+}
+
+.drawer-resize-handle:hover::after,
+.drawer-resize-handle:focus-visible::after,
+.drawer-panel.resizing .drawer-resize-handle::after {
+  background: var(--accent);
 }
 
 .drawer-header {
-  padding: 16px 20px;
+  padding: 15px 20px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-chrome);
   display: flex;
@@ -2254,21 +2458,161 @@ textarea {
 .drawer-body {
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
-  padding: 18px 20px 28px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
 }
 
 .drawer-pane {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  gap: 0;
 }
 
-.drawer-quick-links {
+/* Sticky Top Summary Strip (UE Drawer) */
+.drawer-summary-strip {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 8px 12px;
   flex-wrap: wrap;
+  padding: 9px 20px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border);
+}
+
+.drawer-summary-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.drawer-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.drawer-summary-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Commercial Unified Drawer Tab Bar */
+.drawer-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 20px;
+  background: var(--bg-chrome);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.drawer-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.drawer-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 10px 10px 9px;
+  font-family: var(--sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color 0.14s ease, border-color 0.14s ease;
+}
+
+.drawer-tab:hover {
+  color: var(--text-primary);
+}
+
+.drawer-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 4px 4px 0 0;
+}
+
+.drawer-tab.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+
+.drawer-tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  background: var(--neutral-soft);
+  color: var(--text-muted);
+}
+
+.drawer-tab.active .drawer-tab-count {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* Single Scroll Region inside Tabbed / Form Drawers */
+.drawer-tab-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 20px 28px;
+}
+
+.drawer-tab-pane {
+  display: none;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.drawer-tab-pane.active {
+  display: flex;
+}
+
+.drawer-tab-pane-split {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  gap: 0;
 }
 
 .drawer-section {
@@ -2297,6 +2641,176 @@ textarea {
   background: var(--danger-soft);
 }
 
+.drawer-section.drawer-danger-zone:first-child {
+  padding: 14px;
+  border-top: 1px solid var(--danger-border);
+}
+
+/* Quick-Jump Hint Cards inside UE Overview Tab */
+.drawer-quick-jumps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.drawer-quick-jump-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.drawer-quick-jump-card.is-highlight {
+  border-color: var(--info-border);
+  background: var(--info-soft);
+}
+
+.drawer-quick-jump-text {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  min-width: 0;
+}
+
+.drawer-quick-jump-card.is-highlight .drawer-quick-jump-text {
+  color: var(--info-text);
+  font-weight: 500;
+}
+
+/* Titled Form Groups (HSS Subscriber Drawer) */
+.drawer-form-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.drawer-form-group {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.drawer-form-group-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+/* 3GPP Protocol Layer Stratification inside UE Drawer */
+.drawer-layer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.drawer-layer-desc {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  margin-top: -4px;
+}
+
+.proto-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-strong);
+  white-space: nowrap;
+}
+
+.proto-pill-danger {
+  color: var(--danger-text);
+  background: var(--bg-surface);
+  border-color: var(--danger-border);
+}
+
+.drawer-proc-card {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.drawer-danger-zone .drawer-proc-card {
+  background: var(--bg-surface);
+  border-color: var(--danger-border);
+}
+
+.proc-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.proc-card-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.proc-card-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.proc-card-caption {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.proc-state-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.proc-state-hint.proc-hint-recommended {
+  color: var(--info-text);
+  font-weight: 500;
+}
+
+.proc-action-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.proc-action-row select {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
 .drawer-footer {
   display: flex;
   align-items: center;
@@ -2306,47 +2820,14 @@ textarea {
   border-top: 1px solid var(--border-subtle);
 }
 
-.drawer-tabs {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  border-bottom: 1px solid var(--border);
-  margin-bottom: 4px;
+.drawer-footer-sticky {
+  flex-shrink: 0;
+  padding: 12px 20px;
+  background: var(--bg-chrome);
+  border-top: 1px solid var(--border);
 }
 
-.drawer-tab {
-  background: transparent;
-  border: none;
-  border-bottom: 2px solid transparent;
-  padding: 8px 12px;
-  font-family: var(--sans);
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--text-muted);
-  cursor: pointer;
-}
-
-.drawer-tab:hover {
-  color: var(--text-primary);
-}
-
-.drawer-tab.active {
-  color: var(--accent);
-  border-bottom-color: var(--accent);
-  font-weight: 600;
-}
-
-.drawer-tab-pane {
-  display: none;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.drawer-tab-pane.active {
-  display: flex;
-}
-
-/* Bearer Cards inside UE Drawer */
+/* Bearer & Attached UE Cards inside Drawers */
 .bearer-list {
   display: flex;
   flex-direction: column;
@@ -2361,6 +2842,21 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.bearer-card-clickable {
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.bearer-card-clickable:hover {
+  border-color: var(--accent-border);
+  background: var(--bg-hover);
+}
+
+.bearer-card-clickable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
 }
 
 .bearer-card-top {
@@ -2432,6 +2928,12 @@ textarea {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+}
+
+.modal-icon-warn.modal-icon-info {
+  background: var(--info-soft);
+  color: var(--info-text);
+  border-color: var(--info-border);
 }
 
 .modal-title {
@@ -2684,5 +3186,26 @@ textarea {
   .topo-link-line {
     width: 2px;
     height: 18px;
+  }
+}
+
+@media (max-width: 640px) {
+  .drawer-panel {
+    width: 100vw;
+    min-width: 0;
+    max-width: 100vw;
+  }
+
+  .drawer-resize-handle {
+    display: none;
+  }
+
+  .drawer-header,
+  .drawer-summary-strip,
+  .drawer-tabs,
+  .drawer-tab-scroll,
+  .drawer-footer-sticky {
+    padding-left: 14px;
+    padding-right: 14px;
   }
 }

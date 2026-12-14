@@ -8,21 +8,78 @@
   <title data-i18n="app.title">MME Simulator — 核心网网管控制台 (LTE &amp; 5G-NSA EN-DC)</title>
   <script>
     (function () {
-      try {
-        var savedTheme = localStorage.getItem("mme_ui_theme");
-        var theme = savedTheme === "light" || savedTheme === "dark"
-          ? savedTheme
-          : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
-        document.documentElement.dataset.theme = theme;
-        var savedLang = localStorage.getItem("mme_ui_lang");
-        if (savedLang === "en-US" || savedLang === "zh-CN") {
-          document.documentElement.lang = savedLang;
-        }
-        if (localStorage.getItem("mme_ui_sidebar") === "collapsed") {
-          document.documentElement.dataset.sidebar = "collapsed";
-        }
-      } catch (e) {
-        document.documentElement.dataset.theme = "dark";
+      var PREFIX = "__mme_ui_prefs__:";
+      function readWindowNameMap() {
+        try {
+          var raw = window.name;
+          if (typeof raw === "string" && raw.indexOf(PREFIX) === 0) {
+            var parsed = JSON.parse(raw.slice(PREFIX.length));
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              return parsed;
+            }
+          }
+        } catch (e) {}
+        return {};
+      }
+      function readPref(key) {
+        try {
+          var v1 = window.localStorage && window.localStorage.getItem(key);
+          if (v1 !== null && v1 !== "") return v1;
+        } catch (e) {}
+        try {
+          var v2 = window.sessionStorage && window.sessionStorage.getItem(key);
+          if (v2 !== null && v2 !== "") return v2;
+        } catch (e) {}
+        try {
+          var cookies = document.cookie ? document.cookie.split(";") : [];
+          var needle = key + "=";
+          for (var i = 0; i < cookies.length; i++) {
+            var part = cookies[i].trim();
+            if (part.indexOf(needle) === 0) {
+              var v3 = decodeURIComponent(part.slice(needle.length));
+              if (v3 !== "") return v3;
+            }
+          }
+        } catch (e) {}
+        try {
+          var map = readWindowNameMap();
+          if (Object.prototype.hasOwnProperty.call(map, key) && typeof map[key] === "string" && map[key] !== "") {
+            return map[key];
+          }
+        } catch (e) {}
+        return null;
+      }
+      function writePref(key, value) {
+        var strVal = String(value);
+        try {
+          if (window.localStorage) window.localStorage.setItem(key, strVal);
+        } catch (e) {}
+        try {
+          if (window.sessionStorage) window.sessionStorage.setItem(key, strVal);
+        } catch (e) {}
+        try {
+          document.cookie = key + "=" + encodeURIComponent(strVal) + "; path=/; max-age=31536000; SameSite=Lax";
+        } catch (e) {}
+        try {
+          var map = readWindowNameMap();
+          map[key] = strVal;
+          window.name = PREFIX + JSON.stringify(map);
+        } catch (e) {}
+      }
+      window.__mmeUiStorage = { get: readPref, set: writePref };
+
+      var savedTheme = readPref("mme_ui_theme");
+      var theme = (savedTheme === "light" || savedTheme === "dark")
+        ? savedTheme
+        : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      document.documentElement.dataset.theme = theme;
+
+      var savedLang = readPref("mme_ui_lang");
+      if (savedLang === "en-US" || savedLang === "zh-CN") {
+        document.documentElement.lang = savedLang;
+      }
+      if (readPref("mme_ui_sidebar") === "collapsed") {
+        document.documentElement.dataset.sidebar = "collapsed";
       }
     })();
   </script>
@@ -618,6 +675,13 @@
                     </select>
                   </div>
 
+                  <div class="form-row form-span-2">
+                    <label for="tf-ebi" data-i18n="traffic.form.target_bearer">目标承载 (EBI / 隧道)</label>
+                    <select id="tf-ebi" disabled>
+                      <option value="">自动 / 默认承载</option>
+                    </select>
+                  </div>
+
                   <div class="form-row">
                     <label for="tf-teid" data-i18n="traffic.form.manual_teid">手动 UL TEID（选 IMSI 时留空）</label>
                     <input type="number" id="tf-teid" placeholder="例如：1" data-i18n-placeholder="traffic.form.manual_teid_placeholder" />
@@ -699,27 +763,28 @@
           <div class="card">
             <div class="card-header">
               <h2 data-i18n="flows.title">活跃与历史灌包流</h2>
-              <span class="badge badge-neutral tabular" id="flow-count-badge">0</span>
+              <div class="card-header-actions">
+                <input type="text" id="flow-search" class="input-sm input-search" placeholder="搜索流 ID / IMSI / 基站 / IP..." data-i18n-placeholder="flows.search_placeholder" />
+                <span class="badge badge-neutral tabular" id="flow-count-badge">0</span>
+              </div>
             </div>
             <div class="table-wrap">
-              <table class="table-numeric">
+              <table class="table-numeric table-flows">
                 <thead>
                   <tr>
-                    <th data-i18n="flows.col.flow_id">流 ID</th>
-                    <th class="num" data-i18n="flows.col.dl_rate">下行速率</th>
-                    <th class="num" data-i18n="flows.col.ul_rate">上行速率</th>
-                    <th class="num" data-i18n="flows.col.tx_pkts">发送包数</th>
-                    <th class="num" data-i18n="flows.col.rx_pkts">接收包数</th>
+                    <th data-i18n="flows.col.flow_mode">流 / 模式</th>
+                    <th data-i18n="flows.col.target">目标终端与承载</th>
+                    <th class="num" data-i18n="flows.col.throughput">实时吞吐 (DL / UL)</th>
+                    <th class="num" data-i18n="flows.col.pkts">收发包 (TX / RX)</th>
                     <th class="num" data-i18n="flows.col.loss">丢包率</th>
                     <th class="num" data-i18n="flows.col.ooo_dup">乱序 / 重复</th>
                     <th class="num" data-i18n="flows.col.avg_rtt">平均 RTT</th>
-                    <th class="num" data-i18n="flows.col.switches">隧道热切</th>
-                    <th data-i18n="flows.col.live_rate">实时调速 (Mbps)</th>
-                    <th class="actions-col" data-i18n="flows.col.action">操作</th>
+                    <th class="num" data-i18n="flows.col.switches_short" data-i18n-title="flows.col.switches">热切</th>
+                    <th class="actions-col" data-i18n="flows.col.controls">实时调速与操作</th>
                   </tr>
                 </thead>
                 <tbody id="flows-tbody">
-                  <tr><td colspan="11" class="empty" data-i18n="flows.empty">暂无活跃灌包流</td></tr>
+                  <tr><td colspan="9" class="empty" data-i18n="flows.empty">暂无活跃灌包流</td></tr>
                 </tbody>
               </table>
             </div>
@@ -954,6 +1019,20 @@
   <!-- ====================================================================== -->
   <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
   <aside class="drawer-panel hidden" id="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <div
+      class="drawer-resize-handle"
+      id="drawer-resize-handle"
+      role="separator"
+      aria-orientation="vertical"
+      aria-valuemin="420"
+      aria-valuemax="960"
+      aria-valuenow="560"
+      tabindex="0"
+      title="拖动调整宽度 · 双击恢复默认"
+      data-i18n-title="drawer.resize_tip"
+      data-i18n-aria-label="drawer.resize_aria"
+    ></div>
+
     <div class="drawer-header">
       <div class="drawer-heading">
         <h2 class="drawer-title" id="drawer-title"></h2>
@@ -968,303 +1047,461 @@
     </div>
 
     <div class="drawer-body">
-      <!-- 1. eNB Detail & Operations Drawer Pane -->
+      <!-- 1. eNB Detail & Operations Drawer Pane (3 Tabs) -->
       <div class="drawer-pane hidden" id="drawer-enb-content">
-        <div class="drawer-section">
-          <h3 class="drawer-section-title" data-i18n="enbs.drawer.info_title">基站网元属性</h3>
-          <div class="kv-grid" id="drawer-enb-info"></div>
+        <div class="drawer-tabs" role="tablist">
+          <button class="drawer-tab active" type="button" role="tab" aria-selected="true" data-enb-tab="overview">
+            <span data-i18n="enbs.drawer.tab.overview">网元概览</span>
+          </button>
+          <button class="drawer-tab" type="button" role="tab" aria-selected="false" data-enb-tab="ues">
+            <span data-i18n="enbs.drawer.tab.ues">挂接终端</span>
+            <span class="drawer-tab-count tabular" id="enb-tab-ue-count">0</span>
+          </button>
+          <button class="drawer-tab" type="button" role="tab" aria-selected="false" data-enb-tab="control">
+            <span data-i18n="enbs.drawer.tab.control">S1AP 运维控制</span>
+          </button>
         </div>
 
-        <div class="drawer-section">
-          <h3 class="drawer-section-title" data-i18n="enbs.drawer.ues_title">挂接在线终端</h3>
-          <div id="drawer-enb-ues"></div>
-        </div>
-
-        <div class="drawer-section">
-          <h3 class="drawer-section-title" data-i18n="enbs.drawer.s1_ops_title">S1AP 运维控制</h3>
-          <div class="btn-row btn-row-tight">
-            <button class="btn btn-ghost btn-sm" id="btn-enb-config-update" type="button" data-i18n="enbs.action.config_update">下发 MME 配置更新</button>
+        <div class="drawer-tab-scroll" id="enb-drawer-scroll">
+          <!-- eNB Tab 1: Overview -->
+          <div class="drawer-tab-pane active" id="enb-tab-overview" data-enb-panel="overview" role="tabpanel">
+            <div class="drawer-section">
+              <h3 class="drawer-section-title" data-i18n="enbs.drawer.info_title">基站网元属性</h3>
+              <div class="kv-grid" id="drawer-enb-info"></div>
+            </div>
           </div>
-        </div>
 
-        <div class="drawer-section">
-          <h3 class="drawer-section-title" data-i18n="enbs.drawer.overload_title">S1AP 过载控制 (Overload)</h3>
-          <div class="form-row">
-            <label for="enb-overload-action" data-i18n="enbs.drawer.overload_action_label">TS 36.413 过载策略</label>
-            <select id="enb-overload-action">
-              <option value="reject_rrc_cr_non_emergency_mo_dt" data-i18n="enbs.overload.reject_rrc_cr_non_emergency_mo_dt">拒绝非紧急 MO-DT 业务</option>
-              <option value="reject_rrc_cr_signalling" data-i18n="enbs.overload.reject_rrc_cr_signalling">拒绝 RRC 连接信令</option>
-              <option value="permit_emergency_sessions_and_mobile_terminated_services_only" data-i18n="enbs.overload.permit_emergency_sessions_and_mobile_terminated_services_only">仅允许紧急呼叫与被叫业务</option>
-              <option value="permit_high_priority_sessions_and_mobile_terminated_services_only" data-i18n="enbs.overload.permit_high_priority_sessions_and_mobile_terminated_services_only">仅允许高优先级与被叫业务</option>
-              <option value="reject_delay_tolerant_access" data-i18n="enbs.overload.reject_delay_tolerant_access">拒绝时延容忍接入</option>
-            </select>
+          <!-- eNB Tab 2: Attached UEs -->
+          <div class="drawer-tab-pane" id="enb-tab-ues" data-enb-panel="ues" role="tabpanel">
+            <div class="drawer-section">
+              <h3 class="drawer-section-title" data-i18n="enbs.drawer.ues_title">挂接在线终端</h3>
+              <div id="drawer-enb-ues"></div>
+            </div>
           </div>
-          <div class="btn-row btn-row-tight">
-            <button class="btn btn-primary btn-sm" id="btn-enb-overload-start" type="button" data-i18n="enbs.action.overload_start">启动过载控制</button>
-            <button class="btn btn-ghost btn-sm" id="btn-enb-overload-stop" type="button" data-i18n="enbs.action.overload_stop">停止过载控制</button>
-          </div>
-        </div>
 
-        <div class="drawer-section drawer-danger-zone">
-          <h3 class="drawer-section-title" data-i18n="enbs.drawer.danger_title">连接复位与中断</h3>
-          <div class="btn-row btn-row-tight">
-            <button class="btn btn-ghost btn-sm" id="btn-enb-reset" type="button" data-i18n="enbs.action.reset">S1 复位</button>
-            <button class="btn btn-ghost btn-sm" id="btn-enb-disconnect" type="button" data-i18n="enbs.action.disconnect">优雅断开</button>
-            <button class="btn btn-danger btn-sm" id="btn-enb-abort" type="button" data-i18n="enbs.action.abort">强制中断 (ABORT)</button>
+          <!-- eNB Tab 3: S1AP Control -->
+          <div class="drawer-tab-pane" id="enb-tab-control" data-enb-panel="control" role="tabpanel">
+            <div class="drawer-section">
+              <h3 class="drawer-section-title" data-i18n="enbs.drawer.s1_ops_title">S1AP 运维控制</h3>
+              <div class="drawer-proc-card">
+                <div class="proc-card-row">
+                  <div class="proc-card-head">
+                    <div class="proc-card-title" data-i18n="enbs.action.config_update">下发 MME 配置更新</div>
+                  </div>
+                  <button class="btn btn-ghost btn-sm" id="btn-enb-config-update" type="button" data-i18n="enbs.action.config_update">下发 MME 配置更新</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="drawer-section">
+              <h3 class="drawer-section-title" data-i18n="enbs.drawer.overload_title">S1AP 过载控制 (Overload)</h3>
+              <div class="drawer-proc-card">
+                <div class="form-row">
+                  <label for="enb-overload-action" data-i18n="enbs.drawer.overload_action_label">TS 36.413 过载策略</label>
+                  <select id="enb-overload-action">
+                    <option value="reject_rrc_cr_non_emergency_mo_dt" data-i18n="enbs.overload.reject_rrc_cr_non_emergency_mo_dt">拒绝非紧急 MO-DT 业务</option>
+                    <option value="reject_rrc_cr_signalling" data-i18n="enbs.overload.reject_rrc_cr_signalling">拒绝 RRC 连接信令</option>
+                    <option value="permit_emergency_sessions_and_mobile_terminated_services_only" data-i18n="enbs.overload.permit_emergency_sessions_and_mobile_terminated_services_only">仅允许紧急呼叫与被叫业务</option>
+                    <option value="permit_high_priority_sessions_and_mobile_terminated_services_only" data-i18n="enbs.overload.permit_high_priority_sessions_and_mobile_terminated_services_only">仅允许高优先级与被叫业务</option>
+                    <option value="reject_delay_tolerant_access" data-i18n="enbs.overload.reject_delay_tolerant_access">拒绝时延容忍接入</option>
+                  </select>
+                </div>
+                <div class="btn-row btn-row-tight">
+                  <button class="btn btn-primary btn-sm" id="btn-enb-overload-start" type="button" data-i18n="enbs.action.overload_start">启动过载控制</button>
+                  <button class="btn btn-ghost btn-sm" id="btn-enb-overload-stop" type="button" data-i18n="enbs.action.overload_stop">停止过载控制</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="drawer-section drawer-danger-zone">
+              <h3 class="drawer-section-title" data-i18n="enbs.drawer.danger_title">连接复位与中断</h3>
+              <div class="btn-row btn-row-tight">
+                <button class="btn btn-ghost btn-sm" id="btn-enb-reset" type="button" data-i18n="enbs.action.reset">S1 复位</button>
+                <button class="btn btn-ghost btn-sm" id="btn-enb-disconnect" type="button" data-i18n="enbs.action.disconnect">优雅断开</button>
+                <button class="btn btn-danger btn-sm" id="btn-enb-abort" type="button" data-i18n="enbs.action.abort">强制中断 (ABORT)</button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
 
-      <!-- 2. UE Detail, Bearers & Control Plane Drawer Pane -->
+      <!-- 2. UE Detail, Bearers & 3GPP Protocol Layered Control Drawer Pane (Sticky Summary + 4 Tabs) -->
       <div class="drawer-pane hidden" id="drawer-ue-content">
-        <div class="drawer-quick-links">
-          <button class="btn btn-ghost btn-sm" id="btn-ue-trace-sig" type="button" data-i18n="ues.action.trace">追踪信令</button>
-          <button class="btn btn-ghost btn-sm" id="btn-ue-start-traffic" type="button" data-i18n="ues.action.traffic">发起灌包</button>
-        </div>
-
-        <div class="drawer-section">
-          <h3 class="drawer-section-title" data-i18n="ues.drawer.context_title">终端上下文信息</h3>
-          <div class="kv-grid" id="drawer-ue-info"></div>
-        </div>
-
-        <div class="drawer-section">
-          <h3 class="drawer-section-title" data-i18n="ues.drawer.bearers_title">EPS 承载管理</h3>
-          <div class="bearer-list" id="drawer-ue-bearers"></div>
-        </div>
-
-        <div class="drawer-section">
-          <h3 class="drawer-section-title" data-i18n="ues.drawer.create_bearer_title">新建专有承载 (E-RAB Setup)</h3>
-          <div class="form-grid-2">
-            <div class="form-row form-span-2">
-              <label for="ue-bearer-qci" data-i18n="ues.dedicated_qci_label">专有承载 QCI</label>
-              <select id="ue-bearer-qci">
-                <option value="1" data-i18n="ues.qci_1">QCI 1 (VoLTE 语音 GBR)</option>
-                <option value="2" data-i18n="ues.qci_2">QCI 2 (实时视频 GBR)</option>
-                <option value="3" data-i18n="ues.qci_3">QCI 3 (实时交互 GBR)</option>
-                <option value="4" data-i18n="ues.qci_4">QCI 4 (流媒体 GBR)</option>
-                <option value="5" data-i18n="ues.qci_5">QCI 5 (IMS 信令)</option>
-                <option value="6" data-i18n="ues.qci_6">QCI 6 (高优数据)</option>
-                <option value="7" data-i18n="ues.qci_7">QCI 7 (交互数据)</option>
-                <option value="8" data-i18n="ues.qci_8">QCI 8 (标准数据)</option>
-                <option value="9" data-i18n="ues.qci_9">QCI 9 (默认互联网)</option>
-              </select>
-            </div>
-            <div class="form-row">
-              <label for="ue-bearer-gbr-dl" data-i18n="ues.drawer.gbr_dl">GBR 下行 (bps，可选)</label>
-              <input type="number" id="ue-bearer-gbr-dl" placeholder="64000" />
-            </div>
-            <div class="form-row">
-              <label for="ue-bearer-gbr-ul" data-i18n="ues.drawer.gbr_ul">GBR 上行 (bps，可选)</label>
-              <input type="number" id="ue-bearer-gbr-ul" placeholder="64000" />
-            </div>
-            <div class="form-row">
-              <label for="ue-bearer-mbr-dl" data-i18n="ues.drawer.mbr_dl">MBR 下行 (bps，可选)</label>
-              <input type="number" id="ue-bearer-mbr-dl" placeholder="128000" />
-            </div>
-            <div class="form-row">
-              <label for="ue-bearer-mbr-ul" data-i18n="ues.drawer.mbr_ul">MBR 上行 (bps，可选)</label>
-              <input type="number" id="ue-bearer-mbr-ul" placeholder="128000" />
-            </div>
+        <div class="drawer-summary-strip">
+          <div class="drawer-summary-badges">
+            <span class="badge badge-neutral" id="ue-drawer-emm-badge"></span>
+            <span class="badge badge-neutral" id="ue-drawer-rat-badge"></span>
+            <span class="drawer-meta-pill mono" id="ue-drawer-meta-pill"></span>
           </div>
-          <div class="btn-row btn-row-tight">
-            <button class="btn btn-primary btn-sm" id="btn-ue-create-bearer" type="button" data-i18n="ues.action.add_bearer">建立专有承载</button>
+          <div class="drawer-summary-actions">
+            <button class="btn btn-ghost btn-xs" id="btn-ue-trace-sig" type="button" data-i18n="ues.action.trace">追踪信令</button>
+            <button class="btn btn-ghost btn-xs" id="btn-ue-start-traffic" type="button" data-i18n="ues.action.traffic">发起灌包</button>
           </div>
         </div>
 
-        <div class="drawer-section">
-          <h3 class="drawer-section-title" data-i18n="ues.drawer.modify_ctx_title">UE 上下文修改 (UE Context Modification)</h3>
-          <div class="form-grid-2">
-            <div class="form-row">
-              <label for="ue-mod-ambr-dl" data-i18n="ues.drawer.mod_ambr_dl">UE-AMBR 下行 (bps)</label>
-              <input type="number" id="ue-mod-ambr-dl" placeholder="5000000000" />
-            </div>
-            <div class="form-row">
-              <label for="ue-mod-ambr-ul" data-i18n="ues.drawer.mod_ambr_ul">UE-AMBR 上行 (bps)</label>
-              <input type="number" id="ue-mod-ambr-ul" placeholder="1000000000" />
-            </div>
-            <div class="form-row form-span-2">
-              <label for="ue-mod-kenb" data-i18n="ues.drawer.mod_kenb">新安全密钥 K_eNB (64 位 Hex，可选)</label>
-              <input type="text" id="ue-mod-kenb" placeholder="留空则保持当前 K_eNB" data-i18n-placeholder="ues.drawer.mod_kenb_placeholder" />
-            </div>
-          </div>
-          <div class="btn-row btn-row-tight">
-            <button class="btn btn-ghost btn-sm" id="btn-ue-modify-context" type="button" data-i18n="ues.action.modify_context">下发上下文修改</button>
-          </div>
+        <div class="drawer-tabs" role="tablist">
+          <button class="drawer-tab active" type="button" role="tab" aria-selected="true" data-ue-tab="overview">
+            <span data-i18n="ues.drawer.tab.overview">概览与上下文</span>
+          </button>
+          <button class="drawer-tab" type="button" role="tab" aria-selected="false" data-ue-tab="bearers">
+            <span data-i18n="ues.drawer.tab.bearers">承载管理</span>
+            <span class="drawer-tab-count tabular" id="ue-tab-bearer-count">0</span>
+          </button>
+          <button class="drawer-tab" type="button" role="tab" aria-selected="false" data-ue-tab="s1ap">
+            <span data-i18n="ues.drawer.tab.s1ap">接入层 S1AP</span>
+          </button>
+          <button class="drawer-tab" type="button" role="tab" aria-selected="false" data-ue-tab="nas">
+            <span data-i18n="ues.drawer.tab.nas">非接入层 NAS</span>
+          </button>
         </div>
 
-        <div class="drawer-section drawer-danger-zone">
-          <h3 class="drawer-section-title" data-i18n="ues.drawer.ctrl_title">控制面信令触发</h3>
-          <div class="btn-row btn-row-tight">
-            <button class="btn btn-ghost btn-sm" id="btn-ue-paging" type="button" data-i18n="ues.action.paging">寻呼</button>
-            <button class="btn btn-ghost btn-sm" id="btn-ue-release" type="button" data-i18n="ues.action.release">释放上下文</button>
-            <button class="btn btn-danger btn-sm" id="btn-ue-detach" type="button" data-i18n="ues.action.detach">去附着</button>
+        <div class="drawer-tab-scroll" id="ue-drawer-scroll">
+          <!-- UE Tab 1: Overview & Context -->
+          <div class="drawer-tab-pane active" id="ue-tab-overview" data-ue-panel="overview" role="tabpanel">
+            <div class="drawer-section">
+              <h3 class="drawer-section-title" data-i18n="ues.drawer.context_title">终端上下文信息</h3>
+              <div class="kv-grid" id="drawer-ue-info"></div>
+            </div>
+
+            <div class="drawer-section">
+              <h3 class="drawer-section-title" data-i18n="ues.drawer.quick_jump_title">快捷跳转</h3>
+              <div class="drawer-quick-jumps" id="ue-overview-quick-jump"></div>
+            </div>
+          </div>
+
+          <!-- UE Tab 2: Bearers (NAS ESM + S1AP E-RAB) -->
+          <div class="drawer-tab-pane" id="ue-tab-bearers" data-ue-panel="bearers" role="tabpanel">
+            <div class="drawer-section">
+              <div class="drawer-layer-head">
+                <h3 class="drawer-section-title" data-i18n="ues.drawer.layer_esm_title">会话与承载管理</h3>
+                <span class="proto-pill" data-i18n="ues.drawer.pill_esm">NAS ESM + S1AP E-RAB</span>
+              </div>
+              <p class="drawer-layer-desc" data-i18n="ues.drawer.layer_esm_desc">协同管理 EPS 承载 QoS 与 S1-U E-RAB 隧道上下文（TS 24.301 / 36.413）</p>
+
+              <div class="bearer-list" id="drawer-ue-bearers"></div>
+
+              <div class="drawer-proc-card">
+                <div class="proc-card-head">
+                  <div class="proc-card-title" data-i18n="ues.drawer.create_bearer_title">新建专有承载 (E-RAB Setup)</div>
+                </div>
+                <div class="form-grid-2">
+                  <div class="form-row form-span-2">
+                    <label for="ue-bearer-qci" data-i18n="ues.dedicated_qci_label">专有承载 QCI</label>
+                    <select id="ue-bearer-qci">
+                      <option value="1" data-i18n="ues.qci_1">QCI 1 (VoLTE 语音 GBR)</option>
+                      <option value="2" data-i18n="ues.qci_2">QCI 2 (实时视频 GBR)</option>
+                      <option value="3" data-i18n="ues.qci_3">QCI 3 (实时交互 GBR)</option>
+                      <option value="4" data-i18n="ues.qci_4">QCI 4 (流媒体 GBR)</option>
+                      <option value="5" data-i18n="ues.qci_5">QCI 5 (IMS 信令)</option>
+                      <option value="6" data-i18n="ues.qci_6">QCI 6 (高优数据)</option>
+                      <option value="7" data-i18n="ues.qci_7">QCI 7 (交互数据)</option>
+                      <option value="8" data-i18n="ues.qci_8">QCI 8 (标准数据)</option>
+                      <option value="9" data-i18n="ues.qci_9">QCI 9 (默认互联网)</option>
+                    </select>
+                  </div>
+                  <div class="form-row">
+                    <label for="ue-bearer-gbr-dl" data-i18n="ues.drawer.gbr_dl">GBR 下行 (bps，可选)</label>
+                    <input type="number" id="ue-bearer-gbr-dl" placeholder="64000" />
+                  </div>
+                  <div class="form-row">
+                    <label for="ue-bearer-gbr-ul" data-i18n="ues.drawer.gbr_ul">GBR 上行 (bps，可选)</label>
+                    <input type="number" id="ue-bearer-gbr-ul" placeholder="64000" />
+                  </div>
+                  <div class="form-row">
+                    <label for="ue-bearer-mbr-dl" data-i18n="ues.drawer.mbr_dl">MBR 下行 (bps，可选)</label>
+                    <input type="number" id="ue-bearer-mbr-dl" placeholder="128000" />
+                  </div>
+                  <div class="form-row">
+                    <label for="ue-bearer-mbr-ul" data-i18n="ues.drawer.mbr_ul">MBR 上行 (bps，可选)</label>
+                    <input type="number" id="ue-bearer-mbr-ul" placeholder="128000" />
+                  </div>
+                </div>
+                <div class="btn-row btn-row-tight">
+                  <button class="btn btn-primary btn-sm" id="btn-ue-create-bearer" type="button" data-i18n="ues.action.add_bearer">建立专有承载</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- UE Tab 3: AS · S1AP -->
+          <div class="drawer-tab-pane" id="ue-tab-s1ap" data-ue-panel="s1ap" role="tabpanel">
+            <div class="drawer-section">
+              <div class="drawer-layer-head">
+                <h3 class="drawer-section-title" data-i18n="ues.drawer.layer_s1ap_title">接入层 / S1 接口控制</h3>
+                <span class="proto-pill" data-i18n="ues.drawer.pill_s1ap">AS · S1AP</span>
+              </div>
+              <p class="drawer-layer-desc" data-i18n="ues.drawer.layer_s1ap_desc">管理无线/S1 连接上下文、寻呼与 UE-AMBR，不注销 NAS 附着（TS 36.413，MME ↔ eNB）</p>
+
+              <!-- Procedure A: S1AP Paging -->
+              <div class="drawer-proc-card">
+                <div class="proc-card-row">
+                  <div class="proc-card-head">
+                    <div class="proc-card-title" data-i18n="ues.drawer.paging_title">S1AP Paging（寻呼唤醒）</div>
+                    <div class="proc-card-caption mono" data-i18n="ues.drawer.paging_caption">ECM-IDLE → ECM-CONNECTED</div>
+                    <div class="proc-state-hint" id="ue-paging-hint"></div>
+                  </div>
+                  <button class="btn btn-ghost btn-sm" id="btn-ue-paging" type="button" data-i18n="ues.action.paging">寻呼</button>
+                </div>
+              </div>
+
+              <!-- Procedure B: S1AP UE Context Release -->
+              <div class="drawer-proc-card">
+                <div class="proc-card-head">
+                  <div class="proc-card-title" data-i18n="ues.drawer.release_title">UEContextReleaseCommand（释放 S1 上下文）</div>
+                  <div class="proc-card-caption" data-i18n="ues.drawer.release_caption">ECM-CONNECTED → ECM-IDLE，保留 EMM 附着与 IP</div>
+                </div>
+                <div class="proc-action-row">
+                  <select id="ue-release-cause" data-i18n-aria-label="ues.drawer.release_cause_aria">
+                    <option value="RadioNetwork:UserInactivity" data-i18n="ues.cause.s1ap.user_inactivity">RadioNetwork · UserInactivity（用户不活跃）</option>
+                    <option value="RadioNetwork:RadioConnectionWithUeLost" data-i18n="ues.cause.s1ap.radio_lost">RadioNetwork · RadioConnectionWithUeLost（无线连接丢失）</option>
+                    <option value="Nas:NormalRelease" data-i18n="ues.cause.s1ap.normal_release">Nas · NormalRelease（正常释放）</option>
+                    <option value="Misc:OmIntervention" data-i18n="ues.cause.s1ap.om_intervention">Misc · OmIntervention（网管运维干预）</option>
+                  </select>
+                  <button class="btn btn-ghost btn-sm" id="btn-ue-release" type="button" data-i18n="ues.action.release">释放上下文</button>
+                </div>
+              </div>
+
+              <!-- Procedure C: S1AP UE Context Modification -->
+              <div class="drawer-proc-card">
+                <div class="proc-card-head">
+                  <div class="proc-card-title" data-i18n="ues.drawer.modify_ctx_title">UE 上下文修改 (UE Context Modification)</div>
+                  <div class="proc-card-caption" data-i18n="ues.drawer.modify_ctx_caption">下发 UE-AMBR 或安全密钥 K_eNB 更新，不中断当前连接</div>
+                </div>
+                <div class="form-grid-2">
+                  <div class="form-row">
+                    <label for="ue-mod-ambr-dl" data-i18n="ues.drawer.mod_ambr_dl">UE-AMBR 下行 (bps)</label>
+                    <input type="number" id="ue-mod-ambr-dl" placeholder="5000000000" />
+                  </div>
+                  <div class="form-row">
+                    <label for="ue-mod-ambr-ul" data-i18n="ues.drawer.mod_ambr_ul">UE-AMBR 上行 (bps)</label>
+                    <input type="number" id="ue-mod-ambr-ul" placeholder="1000000000" />
+                  </div>
+                  <div class="form-row form-span-2">
+                    <label for="ue-mod-kenb" data-i18n="ues.drawer.mod_kenb">新安全密钥 K_eNB (64 位 Hex，可选)</label>
+                    <input type="text" id="ue-mod-kenb" placeholder="留空则保持当前 K_eNB" data-i18n-placeholder="ues.drawer.mod_kenb_placeholder" />
+                  </div>
+                </div>
+                <div class="btn-row btn-row-tight">
+                  <button class="btn btn-ghost btn-sm" id="btn-ue-modify-context" type="button" data-i18n="ues.action.modify_context">下发上下文修改</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- UE Tab 4: NAS · EMM -->
+          <div class="drawer-tab-pane" id="ue-tab-nas" data-ue-panel="nas" role="tabpanel">
+            <div class="drawer-section drawer-danger-zone">
+              <div class="drawer-layer-head">
+                <h3 class="drawer-section-title" data-i18n="ues.drawer.layer_emm_title">非接入层移动性管理</h3>
+                <span class="proto-pill proto-pill-danger" data-i18n="ues.drawer.pill_emm">NAS · EMM</span>
+              </div>
+              <p class="drawer-layer-desc" data-i18n="ues.drawer.layer_emm_desc">经由 DownlinkNASTransport 下发端到端加密 NAS 信令，注销附着并回收 IP 与隧道（TS 24.301，MME ↔ UE）</p>
+
+              <div class="drawer-proc-card">
+                <div class="proc-card-head">
+                  <div class="proc-card-title" data-i18n="ues.drawer.detach_title">NAS MT Detach Request（网络侧去附着）</div>
+                  <div class="proc-card-caption" data-i18n="ues.drawer.detach_caption">强制注销终端附着会话，释放全部 EPS 承载与分配 IP</div>
+                </div>
+                <div class="proc-action-row">
+                  <select id="ue-detach-cause" data-i18n-aria-label="ues.drawer.detach_cause_aria">
+                    <option value="" data-i18n="ues.cause.emm.none">默认：Re-attach Not Required（无 Cause）</option>
+                    <option value="2" data-i18n="ues.cause.emm.2">#2 IMSI unknown in HSS</option>
+                    <option value="3" data-i18n="ues.cause.emm.3">#3 Illegal UE</option>
+                    <option value="7" data-i18n="ues.cause.emm.7">#7 EPS services not allowed</option>
+                    <option value="10" data-i18n="ues.cause.emm.10">#10 Implicitly detached</option>
+                  </select>
+                  <button class="btn btn-danger btn-sm" id="btn-ue-detach" type="button" data-i18n="ues.action.detach">去附着</button>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
 
-      <!-- 3. Local HSS Subscriber Add / Edit Drawer Pane -->
+      <!-- 3. Local HSS Subscriber Add / Edit Drawer Pane (2 Titled Groups + Sticky Footer) -->
       <div class="drawer-pane hidden" id="drawer-sub-content">
-        <div class="form-grid-2">
-          <div class="form-row form-span-2">
-            <label for="sub-imsi" data-i18n="subs.form.imsi">IMSI（15 位数字）</label>
-            <input type="text" id="sub-imsi" placeholder="例如：001010000000099" data-i18n-placeholder="subs.form.imsi_placeholder" />
-          </div>
+        <div class="drawer-tab-scroll" id="sub-drawer-scroll">
+          <div class="drawer-form-groups">
+            <div class="drawer-form-group">
+              <h3 class="drawer-form-group-title" data-i18n="subs.drawer.group_auth">鉴权与密钥参数 (USIM Credentials)</h3>
+              <div class="form-grid-2">
+                <div class="form-row form-span-2">
+                  <label for="sub-imsi" data-i18n="subs.form.imsi">IMSI（15 位数字）</label>
+                  <input type="text" id="sub-imsi" placeholder="例如：001010000000099" data-i18n-placeholder="subs.form.imsi_placeholder" />
+                </div>
 
-          <div class="form-row">
-            <label for="sub-algo" data-i18n="subs.form.algo">鉴权算法</label>
-            <select id="sub-algo">
-              <option value="milenage" data-i18n="subs.form.algo_milenage">Milenage</option>
-              <option value="xor" data-i18n="subs.form.algo_xor">XOR</option>
-            </select>
-          </div>
+                <div class="form-row">
+                  <label for="sub-algo" data-i18n="subs.form.algo">鉴权算法</label>
+                  <select id="sub-algo">
+                    <option value="milenage" data-i18n="subs.form.algo_milenage">Milenage</option>
+                    <option value="xor" data-i18n="subs.form.algo_xor">XOR</option>
+                  </select>
+                </div>
 
-          <div class="form-row">
-            <label for="sub-apn" data-i18n="subs.form.apn">默认 APN</label>
-            <input type="text" id="sub-apn" value="internet" />
-          </div>
+                <div class="form-row">
+                  <label for="sub-sqn" data-i18n="subs.form.sqn">初始 SQN</label>
+                  <input type="number" id="sub-sqn" value="32" min="0" />
+                </div>
 
-          <div class="form-row form-span-2">
-            <label for="sub-k" data-i18n="subs.form.k">根密钥 K（32 位十六进制）</label>
-            <input type="text" id="sub-k" value="465b5ce8b199b49faa5f0a2ee238a6bc" />
-          </div>
+                <div class="form-row form-span-2">
+                  <label for="sub-k" data-i18n="subs.form.k">根密钥 K（32 位十六进制）</label>
+                  <input type="text" id="sub-k" value="465b5ce8b199b49faa5f0a2ee238a6bc" />
+                </div>
 
-          <div class="form-row form-span-2">
-            <label for="sub-opc" data-i18n="subs.form.opc">OPc（32 位十六进制）</label>
-            <input type="text" id="sub-opc" value="e8ed289deba952e4283b54e88e6183ca" />
-          </div>
+                <div class="form-row form-span-2">
+                  <label for="sub-opc" data-i18n="subs.form.opc">OPc（32 位十六进制）</label>
+                  <input type="text" id="sub-opc" value="e8ed289deba952e4283b54e88e6183ca" />
+                </div>
 
-          <div class="form-row form-span-2">
-            <label for="sub-op" data-i18n="subs.form.op">OP（32 位十六进制，与 OPc 二选一）</label>
-            <input type="text" id="sub-op" value="" placeholder="与 OPc 二选一，留空表示不使用 OP" data-i18n-placeholder="subs.form.op_placeholder" />
-          </div>
+                <div class="form-row form-span-2">
+                  <label for="sub-op" data-i18n="subs.form.op">OP（32 位十六进制，与 OPc 二选一）</label>
+                  <input type="text" id="sub-op" value="" placeholder="与 OPc 二选一，留空表示不使用 OP" data-i18n-placeholder="subs.form.op_placeholder" />
+                </div>
 
-          <div class="form-row">
-            <label for="sub-amf" data-i18n="subs.form.amf">AMF（4 位十六进制）</label>
-            <input type="text" id="sub-amf" value="8000" />
-          </div>
+                <div class="form-row form-span-2">
+                  <label for="sub-amf" data-i18n="subs.form.amf">AMF（4 位十六进制）</label>
+                  <input type="text" id="sub-amf" value="8000" />
+                </div>
+              </div>
+            </div>
 
-          <div class="form-row">
-            <label for="sub-sqn" data-i18n="subs.form.sqn">初始 SQN</label>
-            <input type="number" id="sub-sqn" value="32" min="0" />
-          </div>
+            <div class="drawer-form-group">
+              <h3 class="drawer-form-group-title" data-i18n="subs.drawer.group_profile">业务签约与 QoS (Profile &amp; EN-DC)</h3>
+              <div class="form-grid-2">
+                <div class="form-row">
+                  <label for="sub-apn" data-i18n="subs.form.apn">默认 APN</label>
+                  <input type="text" id="sub-apn" value="internet" />
+                </div>
 
-          <div class="form-row">
-            <label for="sub-qci" data-i18n="subs.form.qci">默认 QCI</label>
-            <input type="number" id="sub-qci" value="9" min="1" max="9" />
-          </div>
+                <div class="form-row">
+                  <label for="sub-qci" data-i18n="subs.form.qci">默认 QCI</label>
+                  <input type="number" id="sub-qci" value="9" min="1" max="9" />
+                </div>
 
-          <div class="form-row checkbox-inline">
-            <label class="checkbox-label">
-              <input type="checkbox" id="sub-endc" checked />
-              <span data-i18n="subs.form.allow_endc">允许 5G EN-DC (DCNR)</span>
-            </label>
-          </div>
+                <div class="form-row">
+                  <label for="sub-ambr-dl" data-i18n="subs.form.ambr_dl">UE-AMBR 下行 (bps)</label>
+                  <input type="number" id="sub-ambr-dl" value="5000000000" />
+                </div>
 
-          <div class="form-row">
-            <label for="sub-ambr-dl" data-i18n="subs.form.ambr_dl">UE-AMBR 下行 (bps)</label>
-            <input type="number" id="sub-ambr-dl" value="5000000000" />
-          </div>
+                <div class="form-row">
+                  <label for="sub-ambr-ul" data-i18n="subs.form.ambr_ul">UE-AMBR 上行 (bps)</label>
+                  <input type="number" id="sub-ambr-ul" value="1000000000" />
+                </div>
 
-          <div class="form-row">
-            <label for="sub-ambr-ul" data-i18n="subs.form.ambr_ul">UE-AMBR 上行 (bps)</label>
-            <input type="number" id="sub-ambr-ul" value="1000000000" />
+                <div class="form-row form-span-2">
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="sub-endc" checked />
+                    <span data-i18n="subs.form.allow_endc">允许 5G EN-DC (DCNR)</span>
+                  </label>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
-        <div class="drawer-footer">
+        <div class="drawer-footer drawer-footer-sticky">
           <button class="btn btn-ghost btn-sm" id="btn-cancel-sub" type="button" data-i18n="common.cancel">取消</button>
           <button class="btn btn-primary btn-sm" id="btn-submit-sub" type="button" data-i18n="subs.form.btn_save">保存用户</button>
         </div>
       </div>
 
-      <!-- 4. Fault Rule Builder Drawer Pane (Guided Form + Raw JSON) -->
+      <!-- 4. Fault Rule Builder Drawer Pane (Unified Tabs + Sticky Footer) -->
       <div class="drawer-pane hidden" id="drawer-fault-content">
         <div class="drawer-tabs" role="tablist">
-          <button class="drawer-tab active" type="button" role="tab" data-fault-tab="form" data-i18n="faults.builder.tab_form">向导表单</button>
-          <button class="drawer-tab" type="button" role="tab" data-fault-tab="json" data-i18n="faults.builder.tab_json">JSON 编辑</button>
+          <button class="drawer-tab active" type="button" role="tab" aria-selected="true" data-fault-tab="form">
+            <span data-i18n="faults.builder.tab_form">向导表单</span>
+          </button>
+          <button class="drawer-tab" type="button" role="tab" aria-selected="false" data-fault-tab="json">
+            <span data-i18n="faults.builder.tab_json">JSON 编辑</span>
+          </button>
         </div>
 
-        <div class="drawer-tab-pane active" id="fault-form-pane">
-          <div class="form-grid-2">
-            <div class="form-row">
-              <label for="fb-id" data-i18n="faults.builder.id">规则 ID</label>
-              <input type="text" id="fb-id" placeholder="例如：delay_attach_accept" data-i18n-placeholder="faults.builder.id_placeholder" />
-            </div>
+        <div class="drawer-tab-pane drawer-tab-pane-split active" id="fault-form-pane" role="tabpanel">
+          <div class="drawer-tab-scroll">
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label for="fb-id" data-i18n="faults.builder.id">规则 ID</label>
+                <input type="text" id="fb-id" placeholder="例如：delay_attach_accept" data-i18n-placeholder="faults.builder.id_placeholder" />
+              </div>
 
-            <div class="form-row">
-              <label for="fb-priority" data-i18n="faults.builder.priority">优先级（越大越先执行）</label>
-              <input type="number" id="fb-priority" value="100" />
-            </div>
+              <div class="form-row">
+                <label for="fb-priority" data-i18n="faults.builder.priority">优先级（越大越先执行）</label>
+                <input type="number" id="fb-priority" value="100" />
+              </div>
 
-            <div class="form-row form-span-2">
-              <label for="fb-hook" data-i18n="faults.builder.hook">拦截点 (HookPoint)</label>
-              <select id="fb-hook">
-                <option value="dl_typed_s1ap" data-i18n="faults.hook.dl_typed_s1ap">dl_typed_s1ap — 下行 S1AP / NAS (Typed)</option>
-                <option value="ul_typed_s1ap" data-i18n="faults.hook.ul_typed_s1ap">ul_typed_s1ap — 上行 S1AP / NAS (Typed)</option>
-                <option value="dl_raw_s1ap" data-i18n="faults.hook.dl_raw_s1ap">dl_raw_s1ap — 下行 S1AP 原始字节 (Raw)</option>
-                <option value="ul_raw_s1ap" data-i18n="faults.hook.ul_raw_s1ap">ul_raw_s1ap — 上行 S1AP 原始字节 (Raw)</option>
-                <option value="transport" data-i18n="faults.hook.transport">transport — SCTP 传输层</option>
-              </select>
-            </div>
+              <div class="form-row form-span-2">
+                <label for="fb-hook" data-i18n="faults.builder.hook">拦截点 (HookPoint)</label>
+                <select id="fb-hook">
+                  <option value="dl_typed_s1ap" data-i18n="faults.hook.dl_typed_s1ap">dl_typed_s1ap — 下行 S1AP / NAS (Typed)</option>
+                  <option value="ul_typed_s1ap" data-i18n="faults.hook.ul_typed_s1ap">ul_typed_s1ap — 上行 S1AP / NAS (Typed)</option>
+                  <option value="dl_raw_s1ap" data-i18n="faults.hook.dl_raw_s1ap">dl_raw_s1ap — 下行 S1AP 原始字节 (Raw)</option>
+                  <option value="ul_raw_s1ap" data-i18n="faults.hook.ul_raw_s1ap">ul_raw_s1ap — 上行 S1AP 原始字节 (Raw)</option>
+                  <option value="transport" data-i18n="faults.hook.transport">transport — SCTP 传输层</option>
+                </select>
+              </div>
 
-            <div class="form-row">
-              <label for="fb-match-imsi" data-i18n="faults.builder.match_imsi">匹配 IMSI（留空不限）</label>
-              <input type="text" id="fb-match-imsi" placeholder="001010000000001" />
-            </div>
+              <div class="form-row">
+                <label for="fb-match-imsi" data-i18n="faults.builder.match_imsi">匹配 IMSI（留空不限）</label>
+                <input type="text" id="fb-match-imsi" placeholder="001010000000001" />
+              </div>
 
-            <div class="form-row">
-              <label for="fb-match-enb" data-i18n="faults.builder.match_enb">匹配 eNB ID（留空不限）</label>
-              <input type="text" id="fb-match-enb" placeholder="0x00101" />
-            </div>
+              <div class="form-row">
+                <label for="fb-match-enb" data-i18n="faults.builder.match_enb">匹配 eNB ID（留空不限）</label>
+                <input type="text" id="fb-match-enb" placeholder="0x00101" />
+              </div>
 
-            <div class="form-row">
-              <label for="fb-match-s1ap-proc" data-i18n="faults.builder.match_s1ap_proc">S1AP 流程码 (0-255，可选)</label>
-              <input type="text" id="fb-match-s1ap-proc" placeholder="例如：17" data-i18n-placeholder="faults.builder.match_s1ap_proc_placeholder" />
-            </div>
+              <div class="form-row">
+                <label for="fb-match-s1ap-proc" data-i18n="faults.builder.match_s1ap_proc">S1AP 流程码 (0-255，可选)</label>
+                <input type="text" id="fb-match-s1ap-proc" placeholder="例如：17" data-i18n-placeholder="faults.builder.match_s1ap_proc_placeholder" />
+              </div>
 
-            <div class="form-row">
-              <label for="fb-match-nas-msg" data-i18n="faults.builder.match_nas_msg">NAS 消息类型 (0x00-0xFF，可选)</label>
-              <input type="text" id="fb-match-nas-msg" placeholder="例如：0x52" data-i18n-placeholder="faults.builder.match_nas_msg_placeholder" />
-            </div>
+              <div class="form-row">
+                <label for="fb-match-nas-msg" data-i18n="faults.builder.match_nas_msg">NAS 消息类型 (0x00-0xFF，可选)</label>
+                <input type="text" id="fb-match-nas-msg" placeholder="例如：0x52" data-i18n-placeholder="faults.builder.match_nas_msg_placeholder" />
+              </div>
 
-            <div class="form-row form-span-2">
-              <label for="fb-hit-mode" data-i18n="faults.builder.hit_mode">生效策略</label>
-              <select id="fb-hit-mode">
-                <option value="always" data-i18n="faults.builder.hit_always">持续生效 (Always)</option>
-                <option value="once" data-i18n="faults.builder.hit_once">仅首次命中 (Once)</option>
-              </select>
-            </div>
+              <div class="form-row form-span-2">
+                <label for="fb-hit-mode" data-i18n="faults.builder.hit_mode">生效策略</label>
+                <select id="fb-hit-mode">
+                  <option value="always" data-i18n="faults.builder.hit_always">持续生效 (Always)</option>
+                  <option value="once" data-i18n="faults.builder.hit_once">仅首次命中 (Once)</option>
+                </select>
+              </div>
 
-            <div class="form-row">
-              <label for="fb-action-type" data-i18n="faults.builder.action_type">注入动作</label>
-              <select id="fb-action-type">
-                <option value="delay_ms" data-i18n="faults.builder.action_delay">延迟发送 (DelayMs)</option>
-                <option value="drop" data-i18n="faults.builder.action_drop">静默丢弃 (Drop)</option>
-                <option value="nas_bad_mac" data-i18n="faults.builder.action_corrupt_nas_mac">破坏 NAS MAC-I</option>
-                <option value="auth_bad_mac" data-i18n="faults.builder.action_corrupt_auth_mac">破坏 AUTN MAC</option>
-                <option value="force_sctp_abort" data-i18n="faults.builder.action_sctp_abort">发送 SCTP ABORT</option>
-                <option value="remove_s1ap_ie" data-i18n="faults.builder.action_remove_ie">移除 S1AP IE (RemoveS1apIe)</option>
-              </select>
-            </div>
+              <div class="form-row">
+                <label for="fb-action-type" data-i18n="faults.builder.action_type">注入动作</label>
+                <select id="fb-action-type">
+                  <option value="delay_ms" data-i18n="faults.builder.action_delay">延迟发送 (DelayMs)</option>
+                  <option value="drop" data-i18n="faults.builder.action_drop">静默丢弃 (Drop)</option>
+                  <option value="nas_bad_mac" data-i18n="faults.builder.action_corrupt_nas_mac">破坏 NAS MAC-I</option>
+                  <option value="auth_bad_mac" data-i18n="faults.builder.action_corrupt_auth_mac">破坏 AUTN MAC</option>
+                  <option value="force_sctp_abort" data-i18n="faults.builder.action_sctp_abort">发送 SCTP ABORT</option>
+                  <option value="remove_s1ap_ie" data-i18n="faults.builder.action_remove_ie">移除 S1AP IE (RemoveS1apIe)</option>
+                </select>
+              </div>
 
-            <div class="form-row">
-              <label for="fb-action-param" data-i18n="faults.builder.action_param">动作参数（时延 ms / IE ID 等）</label>
-              <input type="text" id="fb-action-param" value="2000" />
+              <div class="form-row">
+                <label for="fb-action-param" data-i18n="faults.builder.action_param">动作参数（时延 ms / IE ID 等）</label>
+                <input type="text" id="fb-action-param" value="2000" />
+              </div>
             </div>
           </div>
 
-          <div class="drawer-footer">
+          <div class="drawer-footer drawer-footer-sticky">
             <button class="btn btn-ghost btn-sm" id="btn-sync-to-json" type="button" data-i18n="faults.builder.sync_json">同步至 JSON 预览</button>
             <button class="btn btn-primary btn-sm" id="btn-submit-guided-fault" type="button" data-i18n="faults.btn_upsert">下发故障规则</button>
           </div>
         </div>
 
-        <div class="drawer-tab-pane" id="fault-json-pane">
-          <div class="form-row">
-            <label for="custom-fault-json" data-i18n="faults.custom_label">自定义 FaultRule JSON</label>
-            <textarea id="custom-fault-json" rows="15"></textarea>
+        <div class="drawer-tab-pane drawer-tab-pane-split" id="fault-json-pane" role="tabpanel">
+          <div class="drawer-tab-scroll">
+            <div class="form-row">
+              <label for="custom-fault-json" data-i18n="faults.custom_label">自定义 FaultRule JSON</label>
+              <textarea id="custom-fault-json" rows="16"></textarea>
+            </div>
           </div>
-          <div class="drawer-footer">
+
+          <div class="drawer-footer drawer-footer-sticky">
             <button class="btn btn-primary btn-sm" id="btn-submit-custom-fault" type="button" data-i18n="faults.btn_upsert">下发故障规则</button>
           </div>
         </div>

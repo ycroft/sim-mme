@@ -283,6 +283,12 @@ impl FlowRuntime {
         }
     }
 
+    fn effective_config(&self) -> TrafficFlowConfig {
+        let mut cfg = self.config.clone();
+        cfg.rate_mode = **self.rate_mode.load();
+        cfg
+    }
+
     fn signal_stop(&self) {
         self.running.store(false, Ordering::Release);
         let mut stopped = self
@@ -815,6 +821,34 @@ impl GtpuUserPlane {
             .filter(|f| f.running.load(Ordering::Acquire))
             .map(|f| f.snapshot())
             .collect()
+    }
+
+    /// Lists effective [`TrafficFlowConfig`] (reflecting live [`RateMode`] updates) and
+    /// point-in-time [`FlowStatsSnapshot`] pairs for all currently running flows, sorted by `flow_id`.
+    pub fn list_flows_with_config(&self) -> Vec<(TrafficFlowConfig, FlowStatsSnapshot)> {
+        let mut items: Vec<(TrafficFlowConfig, FlowStatsSnapshot)> = self
+            .inner
+            .flows
+            .iter()
+            .filter(|f| f.running.load(Ordering::Acquire))
+            .map(|f| (f.effective_config(), f.snapshot()))
+            .collect();
+        items.sort_by_key(|(_, stats)| stats.flow_id);
+        items
+    }
+
+    /// Lists effective [`TrafficFlowConfig`] snapshots (reflecting live [`RateMode`] updates)
+    /// for all currently running flows, sorted by `flow_id`.
+    pub fn list_flow_configs(&self) -> Vec<TrafficFlowConfig> {
+        let mut configs: Vec<TrafficFlowConfig> = self
+            .inner
+            .flows
+            .iter()
+            .filter(|f| f.running.load(Ordering::Acquire))
+            .map(|f| f.effective_config())
+            .collect();
+        configs.sort_by_key(|c| c.flow_id);
+        configs
     }
 
     /// Atomically updates the downlink `(peer_dl_addr, peer_dl_teid)` for `ul_teid`
@@ -2807,6 +2841,93 @@ mod tests {
             up.list_flows().is_empty(),
             "all flows must auto-exit and remove themselves once their target tunnel is removed"
         );
+
+        up.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn list_flows_with_config_reflects_live_rate_updates_and_sorting() {
+        let up = GtpuUserPlane::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind GtpuUserPlane");
+        let peer = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind peer");
+        let peer_addr = peer.local_addr().expect("peer addr");
+
+        let ul_teid = up.tunnels().allocate_teid();
+        up.tunnels()
+            .create_tunnel(TunnelEntry::new(
+                ul_teid,
+                peer_addr,
+                Teid(0xBB00_0001),
+                IpAddr::V4(Ipv4Addr::new(10, 45, 3, 1)),
+                Imsi::new("001010000000909").expect("valid imsi"),
+                Ebi::DEFAULT,
+                Qci::DEFAULT_INTERNET,
+                UserPlaneMode::BuiltinGenerator,
+            ))
+            .expect("create tunnel");
+
+        let cfg_hi = TrafficFlowConfig {
+            flow_id: 20,
+            target_ul_teid: ul_teid,
+            protocol: TrafficProtocol::Udp,
+            payload_size: 256,
+            rate_mode: RateMode::Cbr { bps: 1_000_000 },
+            duration_ms: None,
+            src_ip: Ipv4Addr::new(10, 200, 0, 1),
+            src_port: 50000,
+            dst_port: 50001,
+            echo_loopback: true,
+        };
+        let cfg_lo = TrafficFlowConfig {
+            flow_id: 10,
+            target_ul_teid: ul_teid,
+            protocol: TrafficProtocol::IcmpEcho,
+            payload_size: 64,
+            rate_mode: RateMode::Cbr { bps: 500_000 },
+            duration_ms: None,
+            src_ip: Ipv4Addr::new(10, 200, 0, 2),
+            src_port: 0,
+            dst_port: 0,
+            echo_loopback: false,
+        };
+
+        up.start_flow(cfg_hi).expect("start flow 20");
+        up.start_flow(cfg_lo).expect("start flow 10");
+
+        let initial = up.list_flows_with_config();
+        assert_eq!(initial.len(), 2);
+        assert_eq!(initial[0].0.flow_id, 10);
+        assert_eq!(initial[0].1.flow_id, 10);
+        assert_eq!(initial[0].0.protocol, TrafficProtocol::IcmpEcho);
+        assert_eq!(initial[0].0.payload_size, 64);
+        assert!(!initial[0].0.echo_loopback);
+        assert_eq!(initial[1].0.flow_id, 20);
+        assert_eq!(initial[1].1.flow_id, 20);
+        assert_eq!(initial[1].0.rate_mode, RateMode::Cbr { bps: 1_000_000 });
+        assert!(initial[1].0.echo_loopback);
+
+        // Live rate update must be reflected in both list_flows_with_config and list_flow_configs
+        let updated_rate = RateMode::Cbr { bps: 7_500_000 };
+        up.update_flow_rate(20, updated_rate)
+            .expect("update flow 20 rate");
+
+        let after_update = up.list_flows_with_config();
+        assert_eq!(after_update.len(), 2);
+        assert_eq!(after_update[1].0.flow_id, 20);
+        assert_eq!(after_update[1].0.rate_mode, updated_rate);
+
+        let configs = up.list_flow_configs();
+        assert_eq!(configs.len(), 2);
+        assert_eq!(configs[0].flow_id, 10);
+        assert_eq!(configs[1].flow_id, 20);
+        assert_eq!(configs[1].rate_mode, updated_rate);
+
+        let _ = up.stop_flow(10).expect("stop flow 10");
+        assert_eq!(up.list_flows_with_config().len(), 1);
+        assert_eq!(up.list_flow_configs()[0].flow_id, 20);
 
         up.shutdown().await;
     }

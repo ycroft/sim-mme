@@ -1,6 +1,7 @@
 //! Complete HTTP REST API (`/api/v1/*`), Prometheus `/metrics`, WebSocket `/api/v1/ws/events`,
 //! and embedded Web Console router (`build_router`).
 
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -821,12 +822,144 @@ async fn delete_fault(
 // S1-U Traffic Flow Handlers
 // ============================================================================
 
+/// Enriched S1-U traffic flow telemetry combining live [`FlowStatsSnapshot`] counters
+/// (flattened at the top level for 100% backward compatibility) with flow configuration
+/// and UE/eNB/bearer correlation metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnrichedTrafficFlow {
+    #[serde(flatten)]
+    pub stats: FlowStatsSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_ul_teid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<TrafficProtocol>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_mode: Option<RateMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_size: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub echo_loopback: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imsi: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ue_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enb_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enb_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ebi: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qci: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_endc_sgnb: Option<bool>,
+}
+
+struct BearerFlowMeta {
+    imsi: String,
+    ue_ip: Option<String>,
+    enb_id: String,
+    enb_name: Option<String>,
+    ebi: u8,
+    qci: u8,
+    is_endc_sgnb: bool,
+}
+
+/// Builds the sorted list of active S1-U traffic flows enriched with config and UE/eNB/bearer metadata.
+pub(crate) fn list_enriched_traffic_flows(engine: &MmeEngine) -> Vec<EnrichedTrafficFlow> {
+    let raw_flows = engine.gtpu().list_flows_with_config();
+    if raw_flows.is_empty() {
+        return Vec::new();
+    }
+
+    let enb_names: HashMap<String, String> = engine
+        .list_enbs()
+        .into_iter()
+        .filter_map(|enb| enb.enb_name.map(|name| (enb.enb_id, name)))
+        .collect();
+
+    let mut bearer_by_ul_teid: HashMap<u32, BearerFlowMeta> = HashMap::new();
+    for ue in engine.list_ues() {
+        let ue_ip = ue.ue_ip.map(|ip| ip.to_string());
+        let enb_name = enb_names.get(&ue.enb_id).cloned();
+        let imsi = ue.imsi.as_str().to_string();
+        for bearer in ue.bearers {
+            bearer_by_ul_teid.insert(
+                bearer.ul_teid.value(),
+                BearerFlowMeta {
+                    imsi: imsi.clone(),
+                    ue_ip: ue_ip.clone(),
+                    enb_id: ue.enb_id.clone(),
+                    enb_name: enb_name.clone(),
+                    ebi: bearer.ebi.value(),
+                    qci: bearer.qci.value(),
+                    is_endc_sgnb: bearer.is_endc_sgnb,
+                },
+            );
+        }
+    }
+
+    let tunnels = engine.gtpu().tunnels();
+    let mut enriched: Vec<EnrichedTrafficFlow> = raw_flows
+        .into_iter()
+        .map(|(cfg, stats)| {
+            let ul_teid = cfg.target_ul_teid.value();
+            let (imsi, ue_ip, enb_id, enb_name, ebi, qci, is_endc_sgnb) =
+                if let Some(meta) = bearer_by_ul_teid.get(&ul_teid) {
+                    let ue_ip = meta.ue_ip.clone().or_else(|| {
+                        tunnels
+                            .lookup_by_ul_teid(ul_teid)
+                            .map(|t| t.ue_ip.to_string())
+                    });
+                    (
+                        Some(meta.imsi.clone()),
+                        ue_ip,
+                        Some(meta.enb_id.clone()),
+                        meta.enb_name.clone(),
+                        Some(meta.ebi),
+                        Some(meta.qci),
+                        Some(meta.is_endc_sgnb),
+                    )
+                } else if let Some(tunnel) = tunnels.lookup_by_ul_teid(ul_teid) {
+                    (
+                        Some(tunnel.imsi.as_str().to_string()),
+                        Some(tunnel.ue_ip.to_string()),
+                        None,
+                        None,
+                        Some(tunnel.ebi.value()),
+                        Some(tunnel.qci.value()),
+                        None,
+                    )
+                } else {
+                    (None, None, None, None, None, None, None)
+                };
+
+            EnrichedTrafficFlow {
+                stats,
+                target_ul_teid: Some(ul_teid),
+                protocol: Some(cfg.protocol),
+                rate_mode: Some(cfg.rate_mode),
+                payload_size: Some(cfg.payload_size),
+                echo_loopback: Some(cfg.echo_loopback),
+                imsi,
+                ue_ip,
+                enb_id,
+                enb_name,
+                ebi,
+                qci,
+                is_endc_sgnb,
+            }
+        })
+        .collect();
+
+    enriched.sort_by_key(|f| f.stats.flow_id);
+    enriched
+}
+
 async fn list_traffic_flows(
     State(state): State<AppState>,
-) -> Json<ApiResponse<Vec<FlowStatsSnapshot>>> {
-    let mut flows = state.engine.gtpu().list_flows();
-    flows.sort_by_key(|f| f.flow_id);
-    ApiResponse::ok(flows)
+) -> Json<ApiResponse<Vec<EnrichedTrafficFlow>>> {
+    ApiResponse::ok(list_enriched_traffic_flows(&state.engine))
 }
 
 /// Request body for `POST /api/v1/traffic/flows`.

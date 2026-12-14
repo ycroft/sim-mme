@@ -6,6 +6,10 @@
 
   const THEME_STORAGE_KEY = "mme_ui_theme";
   const SIDEBAR_STORAGE_KEY = "mme_ui_sidebar";
+  const DRAWER_WIDTH_KEY = "mme_ui_drawer_width";
+  const DEFAULT_DRAWER_WIDTH = 560;
+  const MIN_DRAWER_WIDTH = 420;
+  const MAX_DRAWER_WIDTH = 960;
   const VALID_VIEWS = [
     "dashboard",
     "enbs",
@@ -121,7 +125,11 @@
     flowRateDrafts: {}, // flow_id -> string draft Mbps
     bearerQciDrafts: {}, // "${imsi}:${ebi}" -> string draft QCI
     lastTfImsiSignature: "",
+    lastTfEbiSignature: "",
     lastSecRenderSig: "",
+    drawerWidth: DEFAULT_DRAWER_WIDTH,
+    ueDrawerTab: "overview",
+    enbDrawerTab: "overview",
     drawer: {
       open: false,
       type: null, // "enb" | "ue" | "sub" | "fault"
@@ -144,6 +152,7 @@
   let lastMilenageOp = "";
   let lastFaultActionType = "delay_ms";
   let confirmResolver = null;
+  let ueDrawerRequestSeq = 0;
 
   const $ = (id) => document.getElementById(id);
 
@@ -251,6 +260,14 @@
     if (v >= 1e6) return (v / 1e6).toFixed(2) + " Mbps";
     if (v >= 1e3) return (v / 1e3).toFixed(1) + " Kbps";
     return v + " bps";
+  }
+
+  function formatRateCompact(bps) {
+    const v = Number(bps || 0);
+    if (v >= 1e9) return parseFloat((v / 1e9).toFixed(2)) + "G";
+    if (v >= 1e6) return parseFloat((v / 1e6).toFixed(1)) + "M";
+    if (v >= 1e3) return parseFloat((v / 1e3).toFixed(1)) + "K";
+    return `${v}bps`;
   }
 
   function formatBytes(bytes) {
@@ -371,27 +388,36 @@
     return "lte";
   }
 
-  function renderRatBadge(ue) {
+  function getRatBadgeInfo(ue) {
     const cat = getUeRatCategory(ue);
     if (cat === "endc") {
-      return `<span class="badge badge-endc">${escapeHtml(t("ues.rat.endc"))}</span>`;
+      return { cls: "badge-endc", key: "ues.rat.endc" };
     }
     if (cat === "lte_dcnr") {
-      return `<span class="badge badge-info">${escapeHtml(t("ues.rat.lte_dcnr"))}</span>`;
+      return { cls: "badge-info", key: "ues.rat.lte_dcnr" };
     }
-    return `<span class="badge badge-neutral">${escapeHtml(t("ues.rat.lte"))}</span>`;
+    return { cls: "badge-neutral", key: "ues.rat.lte" };
+  }
+
+  function renderRatBadge(ue) {
+    const info = getRatBadgeInfo(ue);
+    return `<span class="badge ${info.cls}">${escapeHtml(t(info.key))}</span>`;
+  }
+
+  function getEmmBadgeClass(emmState) {
+    return emmState === "registered_connected"
+      ? "badge-ok"
+      : emmState === "registered_idle"
+        ? "badge-warn"
+        : emmState === "deregistered"
+          ? "badge-err"
+          : "badge-info";
   }
 
   function renderEmmBadge(emmState) {
-    const cls =
-      emmState === "registered_connected"
-        ? "badge-ok"
-        : emmState === "registered_idle"
-          ? "badge-warn"
-          : emmState === "deregistered"
-            ? "badge-err"
-            : "badge-info";
-    return `<span class="badge ${cls}">${escapeHtml(translateMapped("ues.emm", emmState))}</span>`;
+    return `<span class="badge ${getEmmBadgeClass(emmState)}">${escapeHtml(
+      translateMapped("ues.emm", emmState)
+    )}</span>`;
   }
 
   function renderEnbStateBadge(enbState) {
@@ -432,6 +458,7 @@
     const titleEl = $("confirm-title");
     const msgEl = $("confirm-message");
     const okBtn = $("confirm-ok");
+    const iconEl = backdrop ? backdrop.querySelector(".modal-icon-warn") : null;
     if (!backdrop || !titleEl || !msgEl || !okBtn) {
       return Promise.resolve(true);
     }
@@ -440,6 +467,7 @@
     }
     titleEl.textContent = title || t("common.confirm_title");
     msgEl.textContent = message || "";
+    if (iconEl) iconEl.classList.toggle("modal-icon-info", !danger);
     okBtn.classList.toggle("btn-danger", Boolean(danger));
     okBtn.classList.toggle("btn-primary", !danger);
     backdrop.classList.remove("hidden");
@@ -473,14 +501,22 @@
     }
   }
 
-  function setTheme(theme) {
-    const next = theme === "light" ? "light" : "dark";
-    document.documentElement.dataset.theme = next;
+  function persistUiPref(key, value) {
+    if (window.__mmeUiStorage && typeof window.__mmeUiStorage.set === "function") {
+      window.__mmeUiStorage.set(key, value);
+      return;
+    }
     try {
-      localStorage.setItem(THEME_STORAGE_KEY, next);
+      localStorage.setItem(key, value);
     } catch (_) {
       // Ignore storage errors.
     }
+  }
+
+  function setTheme(theme) {
+    const next = theme === "light" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    persistUiPref(THEME_STORAGE_KEY, next);
     updateThemeToggleUi();
     redrawCharts();
   }
@@ -502,11 +538,7 @@
     } else {
       delete root.dataset.sidebar;
     }
-    try {
-      localStorage.setItem(SIDEBAR_STORAGE_KEY, nextCollapsed ? "collapsed" : "expanded");
-    } catch (_) {
-      // Ignore storage errors.
-    }
+    persistUiPref(SIDEBAR_STORAGE_KEY, nextCollapsed ? "collapsed" : "expanded");
     setTimeout(redrawCharts, 210);
   }
 
@@ -883,6 +915,22 @@
       .join("");
   }
 
+  function setEnbDrawerTab(tab) {
+    const valid = ["overview", "ues", "control"];
+    const target = valid.includes(tab) ? tab : "overview";
+    state.enbDrawerTab = target;
+    document.querySelectorAll("[data-enb-tab]").forEach((btn) => {
+      const active = btn.dataset.enbTab === target;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    document.querySelectorAll("[data-enb-panel]").forEach((panel) => {
+      panel.classList.toggle("active", panel.dataset.enbPanel === target);
+    });
+    const scrollEl = $("enb-drawer-scroll");
+    if (scrollEl) scrollEl.scrollTop = 0;
+  }
+
   function renderEnbDrawer() {
     if (!state.drawer.open || state.drawer.type !== "enb") return;
     const enbId = state.drawer.id;
@@ -913,9 +961,13 @@
       ].join("");
     }
 
+    const attached = state.ues.filter((u) => u.enb_id === enb.enb_id);
+    if ($("enb-tab-ue-count")) {
+      $("enb-tab-ue-count").textContent = String(attached.length);
+    }
+
     const uesEl = $("drawer-enb-ues");
     if (uesEl) {
-      const attached = state.ues.filter((u) => u.enb_id === enb.enb_id);
       if (!attached.length) {
         uesEl.innerHTML = `<div class="cell-secondary">${escapeHtml(
           t("enbs.drawer.ues_empty")
@@ -923,7 +975,9 @@
       } else {
         uesEl.innerHTML = `<div class="bearer-list">${attached
           .map(
-            (u) => `<div class="bearer-card">
+            (u) => `<div class="bearer-card bearer-card-clickable" data-ue-detail="${escapeHtml(
+              u.imsi
+            )}">
             <div class="bearer-card-top">
               <span class="mono cell-primary">${escapeHtml(u.imsi)}</span>
               <div class="row-actions">
@@ -945,20 +999,82 @@
     }
   }
 
-  function openEnbDrawer(enbId) {
+  function openEnbDrawer(enbId, { tab } = {}) {
     const enb = state.enbs.find((item) => item.enb_id === enbId);
     if (!enb) return;
+    const isDifferentEnb = !state.drawer.open || state.drawer.type !== "enb" || state.drawer.id !== enbId;
     openDrawer("enb", {
       id: enbId,
       title: enb.enb_name || enb.enb_id,
       subtitle: `${enb.enb_id} · ${enb.peer_addr}`,
     });
+    if (tab) {
+      setEnbDrawerTab(tab);
+    } else if (isDifferentEnb) {
+      setEnbDrawerTab("overview");
+    } else {
+      setEnbDrawerTab(state.enbDrawerTab);
+    }
     renderEnbDrawer();
   }
 
   // ==========================================================================
   // View 3: UE Sessions & UE Detail Drawer
   // ==========================================================================
+
+  function syncTrafficBearerSelect() {
+    const tfImsi = $("tf-imsi");
+    const tfEbi = $("tf-ebi");
+    if (!tfEbi) return;
+
+    const imsi = (tfImsi ? tfImsi.value : "").trim();
+    const lang = i18n ? i18n.getLang() : "zh-CN";
+
+    if (!imsi) {
+      const sig = `manual|${lang}`;
+      if (sig !== state.lastTfEbiSignature) {
+        state.lastTfEbiSignature = sig;
+        tfEbi.innerHTML = `<option value="">${escapeHtml(
+          t("traffic.form.bearer_auto_manual")
+        )}</option>`;
+      }
+      tfEbi.value = "";
+      tfEbi.disabled = true;
+      return;
+    }
+
+    const ue = state.ues.find((u) => u.imsi === imsi) || null;
+    const bearers = ue && Array.isArray(ue.bearers) ? ue.bearers : [];
+    const sig =
+      `ue|${imsi}|${lang}|` +
+      bearers
+        .map((b) => `${b.ebi}:${b.qci}:${b.is_endc_sgnb ? 1 : 0}:${b.ul_teid}`)
+        .join(",");
+
+    if (sig === state.lastTfEbiSignature) {
+      tfEbi.disabled = false;
+      return;
+    }
+    state.lastTfEbiSignature = sig;
+
+    const prevSelected = tfEbi.value;
+    const optionsHtml = [
+      `<option value="">${escapeHtml(t("traffic.form.bearer_auto_default"))}</option>`,
+      ...bearers.map((b) => {
+        const pathLabel = b.is_endc_sgnb ? t("traffic.path.sgnb") : t("traffic.path.menb");
+        const label = `EBI ${b.ebi} · QCI ${b.qci} · ${pathLabel} · TEID ${b.ul_teid}`;
+        return `<option value="${escapeHtml(b.ebi)}">${escapeHtml(label)}</option>`;
+      }),
+    ].join("");
+
+    tfEbi.innerHTML = optionsHtml;
+    tfEbi.disabled = false;
+    if ([...tfEbi.options].some((o) => o.value === prevSelected)) {
+      tfEbi.value = prevSelected;
+    } else {
+      tfEbi.value = "";
+    }
+  }
 
   function syncTrafficImsiSelect() {
     const tfSelect = $("tf-imsi");
@@ -967,23 +1083,25 @@
       t("traffic.form.manual_teid_opt") +
       "|" +
       state.ues.map((u) => `${u.imsi}:${u.ue_ip || ""}`).join(",");
-    if (signature === state.lastTfImsiSignature) return;
-    state.lastTfImsiSignature = signature;
+    if (signature !== state.lastTfImsiSignature) {
+      state.lastTfImsiSignature = signature;
 
-    const prevSelected = tfSelect.value;
-    tfSelect.innerHTML =
-      `<option value="">${escapeHtml(t("traffic.form.manual_teid_opt"))}</option>` +
-      state.ues
-        .map(
-          (u) =>
-            `<option value="${escapeHtml(u.imsi)}">${escapeHtml(u.imsi)} (${escapeHtml(
-              u.ue_ip || t("ues.no_ip")
-            )})</option>`
-        )
-        .join("");
-    if ([...tfSelect.options].some((o) => o.value === prevSelected)) {
-      tfSelect.value = prevSelected;
+      const prevSelected = tfSelect.value;
+      tfSelect.innerHTML =
+        `<option value="">${escapeHtml(t("traffic.form.manual_teid_opt"))}</option>` +
+        state.ues
+          .map(
+            (u) =>
+              `<option value="${escapeHtml(u.imsi)}">${escapeHtml(u.imsi)} (${escapeHtml(
+                u.ue_ip || t("ues.no_ip")
+              )})</option>`
+          )
+          .join("");
+      if ([...tfSelect.options].some((o) => o.value === prevSelected)) {
+        tfSelect.value = prevSelected;
+      }
     }
+    syncTrafficBearerSelect();
   }
 
   function renderUes() {
@@ -1081,6 +1199,22 @@
       ${mbrText}`;
   }
 
+  function setUeDrawerTab(tab) {
+    const valid = ["overview", "bearers", "s1ap", "nas"];
+    const target = valid.includes(tab) ? tab : "overview";
+    state.ueDrawerTab = target;
+    document.querySelectorAll("[data-ue-tab]").forEach((btn) => {
+      const active = btn.dataset.ueTab === target;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    document.querySelectorAll("[data-ue-panel]").forEach((panel) => {
+      panel.classList.toggle("active", panel.dataset.uePanel === target);
+    });
+    const scrollEl = $("ue-drawer-scroll");
+    if (scrollEl) scrollEl.scrollTop = 0;
+  }
+
   function renderUeDrawer(forceBearers = false) {
     if (!state.drawer.open || state.drawer.type !== "ue") return;
     const imsi = state.drawer.id;
@@ -1091,9 +1225,36 @@
       return;
     }
 
+    const bearers = ue.bearers || [];
+    const isIdle = ue.emm_state === "registered_idle";
+
     if ($("drawer-title")) $("drawer-title").textContent = ue.imsi;
     if ($("drawer-subtitle")) {
       $("drawer-subtitle").textContent = `${ue.enb_id} · ${ue.ue_ip || t("ues.no_ip")}`;
+    }
+
+    // Sticky top summary strip (JS-managed, no static data-i18n)
+    const emmBadgeEl = $("ue-drawer-emm-badge");
+    if (emmBadgeEl) {
+      emmBadgeEl.className = `badge ${getEmmBadgeClass(ue.emm_state)}`;
+      emmBadgeEl.textContent = translateMapped("ues.emm", ue.emm_state);
+    }
+    const ratBadgeEl = $("ue-drawer-rat-badge");
+    if (ratBadgeEl) {
+      const ratInfo = getRatBadgeInfo(ue);
+      ratBadgeEl.className = `badge ${ratInfo.cls}`;
+      ratBadgeEl.textContent = t(ratInfo.key);
+    }
+    const metaPillEl = $("ue-drawer-meta-pill");
+    if (metaPillEl) {
+      const metaText = `${ue.ue_ip || t("ues.no_ip")} · ${ue.enb_id}`;
+      metaPillEl.textContent = metaText;
+      metaPillEl.title = metaText;
+    }
+
+    // Live bearer count pill on Bearers tab
+    if ($("ue-tab-bearer-count")) {
+      $("ue-tab-bearer-count").textContent = String(bearers.length);
     }
 
     const infoEl = $("drawer-ue-info");
@@ -1124,10 +1285,62 @@
       ].join("");
     }
 
+    // Overview quick-jump hints (Bearer & State shortcuts)
+    const quickJumpEl = $("ue-overview-quick-jump");
+    if (quickJumpEl) {
+      let stateHintText;
+      if (isIdle) {
+        stateHintText = t("ues.drawer.quick_jump_idle");
+      } else if (ue.emm_state === "registered_connected") {
+        stateHintText = t("ues.drawer.quick_jump_connected");
+      } else {
+        stateHintText = t("ues.drawer.quick_jump_other", {
+          state: translateMapped("ues.emm", ue.emm_state),
+        });
+      }
+      quickJumpEl.innerHTML = `
+        <div class="drawer-quick-jump-card">
+          <span class="drawer-quick-jump-text">${escapeHtml(
+            t("ues.drawer.quick_jump_bearers", { count: bearers.length })
+          )}</span>
+          <button class="btn btn-ghost btn-xs" type="button" data-ue-tab-jump="bearers">${escapeHtml(
+            t("ues.drawer.quick_jump_open_bearers")
+          )}</button>
+        </div>
+        <div class="drawer-quick-jump-card${isIdle ? " is-highlight" : ""}">
+          <span class="drawer-quick-jump-text">${escapeHtml(stateHintText)}</span>
+          <button class="btn ${isIdle ? "btn-primary" : "btn-ghost"} btn-xs" type="button" data-ue-tab-jump="s1ap">${escapeHtml(
+            t("ues.drawer.quick_jump_open_s1ap")
+          )}</button>
+        </div>
+      `;
+    }
+
+    // Dynamic AS · S1AP Paging hint & button emphasis (JS-managed, no data-i18n)
+    const pagingHintEl = $("ue-paging-hint");
+    const pagingBtnEl = $("btn-ue-paging");
+    if (pagingHintEl) {
+      if (isIdle) {
+        pagingHintEl.textContent = t("ues.drawer.paging_hint_idle");
+        pagingHintEl.className = "proc-state-hint proc-hint-recommended";
+      } else if (ue.emm_state === "registered_connected") {
+        pagingHintEl.textContent = t("ues.drawer.paging_hint_connected");
+        pagingHintEl.className = "proc-state-hint";
+      } else {
+        pagingHintEl.textContent = t("ues.drawer.paging_hint_other", {
+          state: translateMapped("ues.emm", ue.emm_state),
+        });
+        pagingHintEl.className = "proc-state-hint";
+      }
+    }
+    if (pagingBtnEl) {
+      pagingBtnEl.classList.toggle("btn-primary", isIdle);
+      pagingBtnEl.classList.toggle("btn-ghost", !isIdle);
+    }
+
     const bearersEl = $("drawer-ue-bearers");
     if (!bearersEl) return;
 
-    const bearers = ue.bearers || [];
     const lang = i18n ? i18n.getLang() : "zh-CN";
 
     if (!bearers.length) {
@@ -1243,27 +1456,7 @@
       .join("");
   }
 
-  async function fetchFreshUeDetail(imsi, forceBearers = false) {
-    try {
-      const fresh = await api("GET", `/api/v1/ues/${encodeURIComponent(imsi)}`);
-      if (state.drawer.open && state.drawer.type === "ue" && state.drawer.id === imsi && fresh) {
-        state.drawer.ueDetail = fresh;
-        renderUeDrawer(forceBearers);
-      }
-    } catch (_) {
-      // Fallback to cached summary in state.ues.
-    }
-  }
-
-  function openUeDrawer(imsi) {
-    const cached = state.ues.find((u) => u.imsi === imsi) || null;
-    openDrawer("ue", {
-      id: imsi,
-      title: imsi,
-      subtitle: cached ? `${cached.enb_id} · ${cached.ue_ip || t("ues.no_ip")}` : "",
-      ueDetail: cached,
-    });
-    // Reset transient forms when switching to a different UE
+  function resetUeDrawerForms() {
     if ($("ue-bearer-gbr-dl")) $("ue-bearer-gbr-dl").value = "";
     if ($("ue-bearer-gbr-ul")) $("ue-bearer-gbr-ul").value = "";
     if ($("ue-bearer-mbr-dl")) $("ue-bearer-mbr-dl").value = "";
@@ -1271,8 +1464,77 @@
     if ($("ue-mod-ambr-dl")) $("ue-mod-ambr-dl").value = "";
     if ($("ue-mod-ambr-ul")) $("ue-mod-ambr-ul").value = "";
     if ($("ue-mod-kenb")) $("ue-mod-kenb").value = "";
-    renderUeDrawer(true);
-    fetchFreshUeDetail(imsi);
+    if ($("ue-release-cause")) $("ue-release-cause").value = "RadioNetwork:UserInactivity";
+    if ($("ue-detach-cause")) $("ue-detach-cause").value = "";
+  }
+
+  async function fetchFreshUeDetail(imsi, forceBearers = false, { surfaceError = false } = {}) {
+    try {
+      const fresh = await api("GET", `/api/v1/ues/${encodeURIComponent(imsi)}`);
+      if (state.drawer.open && state.drawer.type === "ue" && state.drawer.id === imsi && fresh) {
+        state.drawer.ueDetail = fresh;
+        renderUeDrawer(forceBearers);
+      }
+    } catch (err) {
+      if (state.drawer.open && state.drawer.type === "ue" && state.drawer.id === imsi) {
+        closeDrawer();
+        refreshAll();
+        if (surfaceError) {
+          toast(err.message, "err");
+        }
+      }
+    }
+  }
+
+  async function openUeDrawer(imsi, { tab } = {}) {
+    const reqSeq = ++ueDrawerRequestSeq;
+    const isDifferentUe = !state.drawer.open || state.drawer.type !== "ue" || state.drawer.id !== imsi;
+    const targetTab = tab || (isDifferentUe ? "overview" : state.ueDrawerTab);
+    const cached = state.ues.find((u) => u.imsi === imsi) || null;
+    if (cached) {
+      openDrawer("ue", {
+        id: imsi,
+        title: imsi,
+        subtitle: `${cached.enb_id} · ${cached.ue_ip || t("ues.no_ip")}`,
+        ueDetail: cached,
+      });
+      setUeDrawerTab(targetTab);
+      resetUeDrawerForms();
+      renderUeDrawer(true);
+      fetchFreshUeDetail(imsi, false, { surfaceError: true });
+      return;
+    }
+
+    // UE not yet in 3s cache (e.g. flow arrived via 1s WS, or UE already detached):
+    // fetch directly before deciding whether to open or surface error.
+    try {
+      const fresh = await api("GET", `/api/v1/ues/${encodeURIComponent(imsi)}`);
+      if (reqSeq !== ueDrawerRequestSeq) return;
+      if (!fresh) {
+        if (state.drawer.open && state.drawer.type === "ue" && state.drawer.id === imsi) {
+          closeDrawer();
+        }
+        refreshAll();
+        return;
+      }
+      openDrawer("ue", {
+        id: imsi,
+        title: imsi,
+        subtitle: `${fresh.enb_id} · ${fresh.ue_ip || t("ues.no_ip")}`,
+        ueDetail: fresh,
+      });
+      setUeDrawerTab(targetTab);
+      resetUeDrawerForms();
+      renderUeDrawer(true);
+      refreshAll();
+    } catch (err) {
+      if (reqSeq !== ueDrawerRequestSeq) return;
+      if (state.drawer.open && state.drawer.type === "ue" && state.drawer.id === imsi) {
+        closeDrawer();
+      }
+      toast(err.message, "err");
+      refreshAll();
+    }
   }
 
   function traceUeSignaling(imsi) {
@@ -1289,10 +1551,17 @@
   function startTrafficForUe(imsi) {
     syncTrafficImsiSelect();
     if ($("tf-imsi")) $("tf-imsi").value = imsi;
+    syncTrafficBearerSelect();
     if ($("tf-teid")) $("tf-teid").value = "";
     closeDrawer();
     switchView("traffic");
-    if ($("tf-mbps")) $("tf-mbps").focus();
+    const targetInput = $("tf-ebi") && !$("tf-ebi").disabled ? $("tf-ebi") : $("tf-mbps");
+    if (targetInput) {
+      targetInput.focus();
+      if (typeof targetInput.scrollIntoView === "function") {
+        targetInput.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    }
   }
 
   // ==========================================================================
@@ -1707,26 +1976,145 @@
     }
   }
 
+  function formatFlowModeSubline(f) {
+    const parts = [];
+    if (f.protocol === "IcmpEcho") {
+      parts.push("ICMP");
+    } else if (f.protocol === "Udp") {
+      parts.push("UDP");
+    } else if (f.protocol) {
+      parts.push(String(f.protocol));
+    }
+
+    if (f.rate_mode === "MaxRate") {
+      parts.push("MaxRate");
+    } else if (f.rate_mode && typeof f.rate_mode === "object") {
+      if (f.rate_mode.Cbr && f.rate_mode.Cbr.bps !== undefined) {
+        parts.push(`CBR ${formatRateCompact(f.rate_mode.Cbr.bps)}`);
+      } else if (f.rate_mode.Burst && f.rate_mode.Burst.peak_bps !== undefined) {
+        parts.push(`Burst ${formatRateCompact(f.rate_mode.Burst.peak_bps)}`);
+      }
+    }
+
+    if (f.echo_loopback) {
+      parts.push("Echo");
+    }
+    return parts.join(" · ");
+  }
+
+  function buildFlowModeHtml(f) {
+    const subline = formatFlowModeSubline(f);
+    const payloadTitle =
+      f.payload_size !== undefined && f.payload_size !== null
+        ? ` title="${escapeHtml(`${f.payload_size} B`)}"`
+        : "";
+    const subHtml = subline
+      ? `<div class="flow-mode-sub"${payloadTitle}>${escapeHtml(subline)}</div>`
+      : "";
+    return `<div class="flow-cell-stack">
+      <div class="mono cell-primary">#${escapeHtml(f.flow_id)}</div>
+      ${subHtml}
+    </div>`;
+  }
+
+  function buildFlowTargetHtml(f) {
+    if (f.imsi) {
+      const ipText = f.ue_ip || t("ues.no_ip");
+      const metaParts = [];
+      if (f.enb_id) {
+        const enbTitle = f.enb_name ? ` title="${escapeHtml(f.enb_name)}"` : "";
+        metaParts.push(`<span${enbTitle}>eNB ${escapeHtml(f.enb_id)}</span>`);
+      }
+      if (f.ebi !== undefined && f.ebi !== null) {
+        const bearerText =
+          f.qci !== undefined && f.qci !== null
+            ? `EBI ${f.ebi} / QCI ${f.qci}`
+            : `EBI ${f.ebi}`;
+        metaParts.push(`<span>${escapeHtml(bearerText)}</span>`);
+      } else if (f.qci !== undefined && f.qci !== null) {
+        metaParts.push(`<span>QCI ${escapeHtml(f.qci)}</span>`);
+      }
+      if (typeof f.is_endc_sgnb === "boolean") {
+        const pathCls = f.is_endc_sgnb ? "badge-endc" : "badge-neutral";
+        const pathText = f.is_endc_sgnb ? t("traffic.path.sgnb") : t("traffic.path.menb");
+        metaParts.push(
+          `<span class="badge ${pathCls} badge-compact">${escapeHtml(pathText)}</span>`
+        );
+      }
+      if (f.target_ul_teid !== undefined && f.target_ul_teid !== null) {
+        metaParts.push(`<span>TEID ${escapeHtml(f.target_ul_teid)}</span>`);
+      }
+
+      const metaRow = metaParts.length
+        ? `<div class="flow-target-meta">${metaParts.join(
+            '<span class="flow-meta-sep">·</span>'
+          )}</div>`
+        : "";
+
+      return `<div class="flow-cell-stack">
+        <div class="flow-target-primary">
+          <button class="link-mono" type="button" data-open-ue-drawer="${escapeHtml(
+            f.imsi
+          )}" title="${escapeHtml(t("flows.open_ue_title", { imsi: f.imsi }))}">${escapeHtml(
+        f.imsi
+      )}</button>
+          <span class="cell-secondary mono">${escapeHtml(ipText)}</span>
+        </div>
+        ${metaRow}
+      </div>`;
+    }
+
+    const teidText =
+      f.target_ul_teid !== undefined && f.target_ul_teid !== null
+        ? `TEID ${f.target_ul_teid}`
+        : "TEID -";
+    return `<div class="flow-cell-stack">
+      <div class="mono cell-primary">${escapeHtml(teidText)}</div>
+      <div class="cell-secondary">${escapeHtml(t("flows.unassociated_teid"))}</div>
+    </div>`;
+  }
+
   function renderFlows(forceRebuild = false) {
-    if ($("flow-count-badge")) $("flow-count-badge").textContent = String(state.flows.length);
+    const countBadge = $("flow-count-badge");
     const tbody = $("flows-tbody");
     if (!tbody) return;
 
-    if (!state.flows.length) {
-      tbody.innerHTML = `<tr><td colspan="11" class="empty">${escapeHtml(
-        t("flows.empty")
-      )}</td></tr>`;
+    const search = ($("flow-search")?.value || "").trim().toLowerCase();
+    const filtered = state.flows.filter((f) => {
+      if (!search) return true;
+      const hay = `#${f.flow_id} ${f.flow_id} ${f.imsi || ""} ${f.ue_ip || ""} ${
+        f.enb_id || ""
+      } ${f.enb_name || ""} ${f.target_ul_teid ?? ""} ${f.ebi ?? ""} ${f.qci ?? ""} ${
+        f.protocol || ""
+      }`.toLowerCase();
+      return hay.includes(search);
+    });
+
+    if (countBadge) {
+      countBadge.textContent =
+        filtered.length === state.flows.length
+          ? String(state.flows.length)
+          : `${filtered.length} / ${state.flows.length}`;
+    }
+
+    const lang = i18n ? i18n.getLang() : "zh-CN";
+
+    if (!filtered.length) {
+      const emptyKey = state.flows.length === 0 ? "flows.empty" : "flows.empty_filter";
+      tbody.dataset.lang = lang;
+      tbody.innerHTML = `<tr><td colspan="9" class="empty">${escapeHtml(t(emptyKey))}</td></tr>`;
       return;
     }
 
     const existingRows = [...tbody.querySelectorAll("tr[data-flow-row]")];
     const sameFlowSet =
       !forceRebuild &&
-      existingRows.length === state.flows.length &&
-      existingRows.every((row, idx) => row.dataset.flowRow === String(state.flows[idx].flow_id));
+      tbody.dataset.lang === lang &&
+      existingRows.length === filtered.length &&
+      existingRows.every((row, idx) => row.dataset.flowRow === String(filtered[idx].flow_id));
 
     if (sameFlowSet) {
-      state.flows.forEach((f, idx) => {
+      filtered.forEach((f, idx) => {
         const row = existingRows[idx];
         const totalExpected = Number(f.rx_packets || 0) + Number(f.lost_packets || 0);
         const lossPct =
@@ -1739,8 +2127,29 @@
         const hasOoo =
           Number(f.out_of_order_packets || 0) > 0 || Number(f.duplicate_packets || 0) > 0;
 
-        row.querySelector('[data-cell="dl"]').textContent = formatBps(f.dl_bps);
-        row.querySelector('[data-cell="ul"]').textContent = formatBps(f.ul_bps);
+        const modeCell = row.querySelector('[data-cell="mode"]');
+        if (modeCell) {
+          const nextModeSig = `${f.flow_id}|${formatFlowModeSubline(f)}|${f.payload_size ?? ""}`;
+          if (modeCell.dataset.sig !== nextModeSig) {
+            modeCell.dataset.sig = nextModeSig;
+            modeCell.innerHTML = buildFlowModeHtml(f);
+          }
+        }
+        const targetCell = row.querySelector('[data-cell="target"]');
+        if (targetCell) {
+          const nextTargetSig = f.imsi
+            ? `ue|${lang}|${f.imsi}|${f.ue_ip || ""}|${f.enb_id || ""}|${f.enb_name || ""}|${
+                f.ebi ?? ""
+              }|${f.qci ?? ""}|${f.is_endc_sgnb}|${f.target_ul_teid ?? ""}`
+            : `teid|${lang}|${f.target_ul_teid ?? ""}`;
+          if (targetCell.dataset.sig !== nextTargetSig) {
+            targetCell.dataset.sig = nextTargetSig;
+            targetCell.innerHTML = buildFlowTargetHtml(f);
+          }
+        }
+
+        row.querySelector('[data-cell="dl"]').textContent = `↓ ${formatBps(f.dl_bps)}`;
+        row.querySelector('[data-cell="ul"]').textContent = `↑ ${formatBps(f.ul_bps)}`;
         row.querySelector('[data-cell="tx"]').textContent = String(f.tx_packets);
         row.querySelector('[data-cell="rx"]').textContent = String(f.rx_packets);
         const lossCell = row.querySelector('[data-cell="loss"]');
@@ -1755,7 +2164,8 @@
       return;
     }
 
-    tbody.innerHTML = state.flows
+    tbody.dataset.lang = lang;
+    tbody.innerHTML = filtered
       .map((f) => {
         const totalExpected = Number(f.rx_packets || 0) + Number(f.lost_packets || 0);
         const lossPct =
@@ -1770,22 +2180,49 @@
           Number(f.out_of_order_packets || 0) > 0 || Number(f.duplicate_packets || 0) > 0
             ? " cell-warn"
             : "";
+        const modeSig = `${f.flow_id}|${formatFlowModeSubline(f)}|${f.payload_size ?? ""}`;
+        const targetSig = f.imsi
+          ? `ue|${lang}|${f.imsi}|${f.ue_ip || ""}|${f.enb_id || ""}|${f.enb_name || ""}|${
+              f.ebi ?? ""
+            }|${f.qci ?? ""}|${f.is_endc_sgnb}|${f.target_ul_teid ?? ""}`
+          : `teid|${lang}|${f.target_ul_teid ?? ""}`;
+        const modeHtml = buildFlowModeHtml(f);
+        const targetHtml = buildFlowTargetHtml(f);
 
         return `<tr data-flow-row="${escapeHtml(f.flow_id)}">
-          <td class="mono">#${escapeHtml(f.flow_id)}</td>
-          <td class="num mono tabular hud-dl" data-cell="dl">${escapeHtml(formatBps(f.dl_bps))}</td>
-          <td class="num mono tabular hud-ul" data-cell="ul">${escapeHtml(formatBps(f.ul_bps))}</td>
-          <td class="num mono tabular" data-cell="tx">${escapeHtml(f.tx_packets)}</td>
-          <td class="num mono tabular" data-cell="rx">${escapeHtml(f.rx_packets)}</td>
-          <td class="num mono tabular${lossCls}" data-cell="loss">${escapeHtml(lossPct)}% (${escapeHtml(
-          f.lost_packets
-        )})</td>
-          <td class="num mono tabular${oooCls}" data-cell="ooo">${escapeHtml(
+          <td data-cell="mode" data-sig="${escapeHtml(modeSig)}">${modeHtml}</td>
+          <td class="flow-target-cell" data-cell="target" data-sig="${escapeHtml(
+            targetSig
+          )}">${targetHtml}</td>
+          <td class="num">
+            <div class="flow-cell-stack">
+              <div class="flow-rate-dl mono tabular nowrap" data-cell="dl">↓ ${escapeHtml(
+                formatBps(f.dl_bps)
+              )}</div>
+              <div class="flow-rate-ul mono tabular nowrap" data-cell="ul">↑ ${escapeHtml(
+                formatBps(f.ul_bps)
+              )}</div>
+            </div>
+          </td>
+          <td class="num">
+            <div class="flow-cell-stack">
+              <div class="mono tabular nowrap"><span class="flow-kv-tag">TX</span><span data-cell="tx">${escapeHtml(
+                f.tx_packets
+              )}</span></div>
+              <div class="mono tabular nowrap cell-secondary"><span class="flow-kv-tag">RX</span><span data-cell="rx">${escapeHtml(
+                f.rx_packets
+              )}</span></div>
+            </div>
+          </td>
+          <td class="num mono tabular nowrap${lossCls}" data-cell="loss">${escapeHtml(
+          lossPct
+        )}% (${escapeHtml(f.lost_packets)})</td>
+          <td class="num mono tabular nowrap${oooCls}" data-cell="ooo">${escapeHtml(
           f.out_of_order_packets
         )} / ${escapeHtml(f.duplicate_packets)}</td>
-          <td class="num mono tabular" data-cell="rtt">${escapeHtml(rtt)}</td>
-          <td class="num mono tabular" data-cell="sw">${escapeHtml(f.tunnel_switches)}</td>
-          <td>
+          <td class="num mono tabular nowrap" data-cell="rtt">${escapeHtml(rtt)}</td>
+          <td class="num mono tabular nowrap" data-cell="sw">${escapeHtml(f.tunnel_switches)}</td>
+          <td class="actions-col">
             <div class="inline-rate-edit">
               <input type="number" class="input-rate" min="0.1" step="0.5" placeholder="${escapeHtml(
                 t("flows.rate_placeholder")
@@ -1793,12 +2230,10 @@
               <button class="btn btn-primary btn-xs" type="button" data-flow-rate-apply="${escapeHtml(
                 f.flow_id
               )}">${escapeHtml(t("flows.btn_set"))}</button>
+              <button class="btn btn-danger btn-xs" type="button" data-flow-stop="${escapeHtml(
+                f.flow_id
+              )}">${escapeHtml(t("flows.btn_stop"))}</button>
             </div>
-          </td>
-          <td class="actions-col">
-            <button class="btn btn-danger btn-xs" type="button" data-flow-stop="${escapeHtml(
-              f.flow_id
-            )}">${escapeHtml(t("flows.btn_stop"))}</button>
           </td>
         </tr>`;
       })
@@ -2005,11 +2440,19 @@
   }
 
   function setFaultBuilderTab(tab) {
+    const target = tab === "json" ? "json" : "form";
     document.querySelectorAll("[data-fault-tab]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.faultTab === tab);
+      const active = btn.dataset.faultTab === target;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
     });
-    if ($("fault-form-pane")) $("fault-form-pane").classList.toggle("active", tab === "form");
-    if ($("fault-json-pane")) $("fault-json-pane").classList.toggle("active", tab === "json");
+    const formPane = $("fault-form-pane");
+    const jsonPane = $("fault-json-pane");
+    if (formPane) formPane.classList.toggle("active", target === "form");
+    if (jsonPane) jsonPane.classList.toggle("active", target === "json");
+    const activePane = target === "json" ? jsonPane : formPane;
+    const scrollEl = activePane ? activePane.querySelector(".drawer-tab-scroll") : null;
+    if (scrollEl) scrollEl.scrollTop = 0;
   }
 
   function openFaultDrawer() {
@@ -2284,6 +2727,8 @@
     }
 
     syncSubscriberAlgoForm();
+    const scrollEl = $("sub-drawer-scroll");
+    if (scrollEl) scrollEl.scrollTop = 0;
     if (!isEdit && imsiEl) imsiEl.focus();
   }
 
@@ -2436,8 +2881,169 @@
   }
 
   // ==========================================================================
-  // Global Slide-Over Drawer Manager
+  // Global Slide-Over Drawer Manager (Resizable Width + Tabbed Panes)
   // ==========================================================================
+
+  function getMaxDrawerWidth() {
+    const vwLimit = Math.floor(window.innerWidth * 0.92);
+    return Math.max(MIN_DRAWER_WIDTH, Math.min(MAX_DRAWER_WIDTH, vwLimit));
+  }
+
+  function readSavedDrawerWidth() {
+    let raw = null;
+    try {
+      if (window.__mmeUiStorage && typeof window.__mmeUiStorage.get === "function") {
+        raw = window.__mmeUiStorage.get(DRAWER_WIDTH_KEY);
+      } else if (typeof localStorage !== "undefined") {
+        raw = localStorage.getItem(DRAWER_WIDTH_KEY);
+      }
+    } catch (_) {
+      // Ignore storage read errors.
+    }
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_DRAWER_WIDTH;
+  }
+
+  let cancelDrawerResize = () => {};
+
+  function applyDrawerWidth(px, { persist = false, updatePreferred = true } = {}) {
+    const panel = $("drawer-panel");
+    const handle = $("drawer-resize-handle");
+    const maxW = getMaxDrawerWidth();
+    const raw = Number(px);
+    const target = Number.isFinite(raw) ? Math.round(raw) : DEFAULT_DRAWER_WIDTH;
+    const preferred = Math.max(MIN_DRAWER_WIDTH, Math.min(MAX_DRAWER_WIDTH, target));
+    if (updatePreferred) {
+      state.drawerWidth = preferred;
+    }
+    const applied = Math.max(MIN_DRAWER_WIDTH, Math.min(maxW, target));
+
+    if (panel) {
+      panel.style.setProperty("--drawer-width", `${applied}px`);
+    }
+    if (handle) {
+      handle.setAttribute("aria-valuemin", String(MIN_DRAWER_WIDTH));
+      handle.setAttribute("aria-valuemax", String(maxW));
+      handle.setAttribute("aria-valuenow", String(applied));
+    }
+    if (persist) {
+      persistUiPref(DRAWER_WIDTH_KEY, String(updatePreferred ? preferred : applied));
+    }
+    return applied;
+  }
+
+  function initDrawerResize() {
+    const handle = $("drawer-resize-handle");
+    if (!handle) return;
+
+    let activePointerId = null;
+    let startX = 0;
+    let startWidth = DEFAULT_DRAWER_WIDTH;
+    let moved = false;
+
+    const finishResize = (shouldPersist) => {
+      if (activePointerId === null) return;
+      const pid = activePointerId;
+      const didMove = moved;
+      activePointerId = null;
+      moved = false;
+      const panel = $("drawer-panel");
+      if (panel) panel.classList.remove("resizing");
+      document.body.classList.remove("drawer-resizing");
+      try {
+        if (handle.hasPointerCapture && handle.hasPointerCapture(pid)) {
+          handle.releasePointerCapture(pid);
+        }
+      } catch (_) {
+        // Ignore pointer capture release errors.
+      }
+      if (shouldPersist && didMove) {
+        applyDrawerWidth(state.drawerWidth, { persist: true, updatePreferred: true });
+      }
+    };
+
+    cancelDrawerResize = () => finishResize(false);
+
+    handle.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const panel = $("drawer-panel");
+      activePointerId = e.pointerId;
+      startX = e.clientX;
+      const rectWidth = panel ? panel.getBoundingClientRect().width : 0;
+      startWidth = rectWidth > 0 ? rectWidth : state.drawerWidth;
+      moved = false;
+      if (panel) panel.classList.add("resizing");
+      document.body.classList.add("drawer-resizing");
+      try {
+        if (handle.setPointerCapture) {
+          handle.setPointerCapture(e.pointerId);
+        }
+      } catch (_) {
+        // Ignore pointer capture errors.
+      }
+    });
+
+    handle.addEventListener("pointermove", (e) => {
+      if (activePointerId === null || e.pointerId !== activePointerId) return;
+      if (e.pointerType === "mouse" && e.buttons === 0) {
+        finishResize(moved);
+        return;
+      }
+      const dx = startX - e.clientX;
+      if (!moved && Math.abs(dx) < 2) return;
+      moved = true;
+      const clampedDrag = Math.max(MIN_DRAWER_WIDTH, Math.min(getMaxDrawerWidth(), startWidth + dx));
+      applyDrawerWidth(clampedDrag, { persist: false, updatePreferred: true });
+    });
+
+    handle.addEventListener("pointerup", (e) => {
+      if (e.pointerId !== activePointerId) return;
+      finishResize(true);
+    });
+
+    handle.addEventListener("pointercancel", (e) => {
+      if (e.pointerId !== activePointerId) return;
+      finishResize(true);
+    });
+
+    handle.addEventListener("lostpointercapture", (e) => {
+      if (e.pointerId === activePointerId) {
+        finishResize(moved);
+      }
+    });
+
+    window.addEventListener("blur", () => finishResize(false));
+
+    handle.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      finishResize(false);
+      applyDrawerWidth(DEFAULT_DRAWER_WIDTH, { persist: true, updatePreferred: true });
+    });
+
+    handle.addEventListener("keydown", (e) => {
+      const currentApplied = Math.max(
+        MIN_DRAWER_WIDTH,
+        Math.min(getMaxDrawerWidth(), state.drawerWidth)
+      );
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        applyDrawerWidth(Math.min(getMaxDrawerWidth(), currentApplied + 32), {
+          persist: true,
+          updatePreferred: true,
+        });
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        applyDrawerWidth(Math.max(MIN_DRAWER_WIDTH, currentApplied - 32), {
+          persist: true,
+          updatePreferred: true,
+        });
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        applyDrawerWidth(DEFAULT_DRAWER_WIDTH, { persist: true, updatePreferred: true });
+      }
+    });
+  }
 
   function openDrawer(type, opts = {}) {
     state.drawer.open = true;
@@ -2454,15 +3060,21 @@
       if (pane) pane.classList.toggle("hidden", paneName !== type);
     });
 
+    applyDrawerWidth(state.drawerWidth, { persist: false, updatePreferred: false });
+
     if ($("drawer-backdrop")) $("drawer-backdrop").classList.remove("hidden");
     if ($("drawer-panel")) $("drawer-panel").classList.remove("hidden");
   }
 
   function closeDrawer() {
+    cancelDrawerResize();
+    ueDrawerRequestSeq += 1;
     state.drawer.open = false;
     state.drawer.type = null;
     state.drawer.id = null;
     state.drawer.ueDetail = null;
+    if ($("drawer-panel")) $("drawer-panel").classList.remove("resizing");
+    document.body.classList.remove("drawer-resizing");
     if ($("drawer-backdrop")) $("drawer-backdrop").classList.add("hidden");
     if ($("drawer-panel")) $("drawer-panel").classList.add("hidden");
   }
@@ -2872,6 +3484,7 @@
 
   if ($("sig-filter-imsi")) $("sig-filter-imsi").addEventListener("input", renderSignaling);
   if ($("sig-filter-text")) $("sig-filter-text").addEventListener("input", renderSignaling);
+  if ($("flow-search")) $("flow-search").addEventListener("input", () => renderFlows());
 
   if ($("btn-sig-pause")) {
     $("btn-sig-pause").addEventListener("click", () => {
@@ -2927,18 +3540,20 @@
     });
   }
 
-  // S1-U Traffic start & IMSI/TEID mutual clarity
+  // S1-U Traffic start & IMSI/Bearer/TEID mutual clarity
   if ($("tf-imsi")) {
     $("tf-imsi").addEventListener("change", () => {
       if ($("tf-imsi").value && $("tf-teid")) {
         $("tf-teid").value = "";
       }
+      syncTrafficBearerSelect();
     });
   }
   if ($("btn-tf-start")) {
     $("btn-tf-start").addEventListener("click", async () => {
       try {
         const imsi = ($("tf-imsi")?.value || "").trim() || null;
+        const ebiVal = ($("tf-ebi")?.value || "").trim();
         const teidVal = ($("tf-teid")?.value || "").trim();
         const target_ul_teid = teidVal ? Number(teidVal) : null;
         const protocol = $("tf-proto")?.value || "Udp";
@@ -2960,6 +3575,9 @@
           duration_ms: durVal ? Number(durVal) : null,
           echo_loopback: Boolean($("tf-echo")?.checked),
         };
+        if (imsi && ebiVal) {
+          payload.ebi = Number(ebiVal);
+        }
         const res = await api("POST", "/api/v1/traffic/flows", payload);
         toast(t("toast.flow_started", { id: res.flow_id }));
         refreshAll();
@@ -3175,14 +3793,25 @@
     $("btn-ue-release").addEventListener("click", async () => {
       const imsi = state.drawer.id;
       if (!imsi) return;
+      const causeSel = $("ue-release-cause");
+      const rawCause = (causeSel ? causeSel.value : "RadioNetwork:UserInactivity") || "RadioNetwork:UserInactivity";
+      const colonIdx = rawCause.indexOf(":");
+      const group = colonIdx > 0 ? rawCause.slice(0, colonIdx) : "RadioNetwork";
+      const variant = colonIdx > 0 ? rawCause.slice(colonIdx + 1) : "UserInactivity";
+      const causeLabel =
+        causeSel && causeSel.selectedIndex >= 0 && causeSel.options[causeSel.selectedIndex]
+          ? causeSel.options[causeSel.selectedIndex].textContent
+          : `${group} · ${variant}`;
       const ok = await confirmAction({
         title: t("ues.action.release"),
-        message: `${t("ues.action_name.release_context")} — ${imsi}`,
-        danger: true,
+        message: t("ues.confirm.release_context", { imsi, cause: causeLabel }),
+        danger: false,
       });
       if (!ok) return;
       try {
-        await api("POST", `/api/v1/ues/${encodeURIComponent(imsi)}/release-context`, {});
+        await api("POST", `/api/v1/ues/${encodeURIComponent(imsi)}/release-context`, {
+          cause: { [group]: variant },
+        });
         toast(t("toast.ue_action_sent", { action: translateUeAction("release-context"), imsi }));
         await fetchFreshUeDetail(imsi);
         refreshAll();
@@ -3196,14 +3825,21 @@
     $("btn-ue-detach").addEventListener("click", async () => {
       const imsi = state.drawer.id;
       if (!imsi) return;
+      const causeSel = $("ue-detach-cause");
+      const rawVal = (causeSel ? causeSel.value : "").trim();
+      const causeLabel =
+        causeSel && causeSel.selectedIndex >= 0 && causeSel.options[causeSel.selectedIndex]
+          ? causeSel.options[causeSel.selectedIndex].textContent
+          : t("ues.cause.emm.none");
       const ok = await confirmAction({
         title: t("ues.action.detach"),
-        message: t("ues.confirm.detach", { imsi }),
+        message: t("ues.confirm.detach_with_cause", { imsi, cause: causeLabel }),
         danger: true,
       });
       if (!ok) return;
+      const body = rawVal !== "" ? { cause: Number(rawVal) } : {};
       try {
-        await api("POST", `/api/v1/ues/${encodeURIComponent(imsi)}/detach`, {});
+        await api("POST", `/api/v1/ues/${encodeURIComponent(imsi)}/detach`, body);
         toast(t("toast.ue_action_sent", { action: translateUeAction("detach"), imsi }));
         closeDrawer();
         refreshAll();
@@ -3464,6 +4100,21 @@
       setFaultBuilderTab(faultTabBtn.dataset.faultTab);
       return;
     }
+    const ueTabBtn = e.target.closest("[data-ue-tab]");
+    if (ueTabBtn) {
+      setUeDrawerTab(ueTabBtn.dataset.ueTab);
+      return;
+    }
+    const ueTabJumpBtn = e.target.closest("[data-ue-tab-jump]");
+    if (ueTabJumpBtn) {
+      setUeDrawerTab(ueTabJumpBtn.dataset.ueTabJump);
+      return;
+    }
+    const enbTabBtn = e.target.closest("[data-enb-tab]");
+    if (enbTabBtn) {
+      setEnbDrawerTab(enbTabBtn.dataset.enbTab);
+      return;
+    }
 
     // 5. Security priority reorder buttons
     const secMoveBtn = e.target.closest("[data-sec-move]");
@@ -3510,6 +4161,12 @@
     }
 
     // 7. UE actions & per-bearer actions inside UE drawer
+    const openUeDrawerBtn = e.target.closest("[data-open-ue-drawer]");
+    if (openUeDrawerBtn) {
+      openUeDrawer(openUeDrawerBtn.dataset.openUeDrawer);
+      return;
+    }
+
     const ueDetail = e.target.closest("[data-ue-detail]");
     if (ueDetail) {
       openUeDrawer(ueDetail.dataset.ueDetail);
@@ -3734,7 +4391,10 @@
     if (dashWrap) ro.observe(dashWrap);
     if (mainWrap) ro.observe(mainWrap);
   }
-  window.addEventListener("resize", () => redrawCharts());
+  window.addEventListener("resize", () => {
+    applyDrawerWidth(state.drawerWidth, { persist: false, updatePreferred: false });
+    redrawCharts();
+  });
 
   window.addEventListener("hashchange", () => {
     const hashView = location.hash.replace(/^#/, "");
@@ -3746,6 +4406,9 @@
   // ==========================================================================
   // Boot Sequence
   // ==========================================================================
+
+  initDrawerResize();
+  applyDrawerWidth(readSavedDrawerWidth(), { persist: false, updatePreferred: true });
 
   if (i18n) {
     i18n.applyTranslations(document);

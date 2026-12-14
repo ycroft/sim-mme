@@ -440,7 +440,13 @@ async def run_all_tests() -> list[CaseResult]:
                 "view-subscribers",
                 "view-config",
                 "drawer-panel",
+                "drawer-resize-handle",
+                "ue-drawer-emm-badge",
                 "confirm-modal",
+                "ue-release-cause",
+                "ue-detach-cause",
+                "tf-ebi",
+                "flow-search",
             )
             missing_nms_ids = [nid for nid in required_nms_ids if f'id="{nid}"' not in html_text]
             ui01_checks["nms_required_ids_present"] = len(required_nms_ids) - len(missing_nms_ids)
@@ -460,6 +466,10 @@ async def run_all_tests() -> list[CaseResult]:
             ui01_checks["events_endpoint_wired"] = "/api/v1/events" in app_js_text
             if missing_ctrl_endpoints:
                 ui01_findings.append(f"/assets/app.js missing backend control endpoints: {missing_ctrl_endpoints}")
+            has_drawer_width_key = "mme_ui_drawer_width" in app_js_text
+            ui01_checks["drawer_width_storage_key_present"] = has_drawer_width_key
+            if not has_drawer_width_key:
+                ui01_findings.append("/assets/app.js missing drawer width storage key 'mme_ui_drawer_width'")
 
             # Verify web/style.css contains zero hardcoded hex colors outside theme variable blocks
             style_css_text = asset_texts.get("/assets/style.css", "")
@@ -1058,9 +1068,12 @@ async def run_all_tests() -> list[CaseResult]:
             if r_tf_start.status_code != 200:
                 up01_findings.append(f"POST /api/v1/traffic/flows failed: HTTP {r_tf_start.status_code} {r_tf_start.text}")
             else:
-                flow_id = r_tf_start.json()["data"]["flow_id"]
+                start_data = r_tf_start.json()["data"]
+                flow_id = start_data["flow_id"]
+                expected_ul_teid = start_data.get("config", {}).get("target_ul_teid")
                 await asyncio.sleep(2.5)
                 flows_10m = (await client.get(f"{API_BASE}/api/v1/traffic/flows")).json().get("data", [])
+                ue_up01 = (await client.get(f"{API_BASE}/api/v1/ues/{DEFAULT_IMSI}")).json().get("data") or {}
                 f10 = next((f for f in flows_10m if f.get("flow_id") == flow_id), None)
                 up01_details["stats_10mbps"] = f10
                 if not f10:
@@ -1083,6 +1096,56 @@ async def run_all_tests() -> list[CaseResult]:
                     up01_details["loss_ratio"] = round(loss_ratio, 4)
                     if loss_ratio > 0.05:
                         up01_findings.append(f"High packet loss: lost={lost}, rx={rx_pkts} ({loss_ratio*100:.2f}%)")
+
+                    # Verify EnrichedTrafficFlow metadata matches the target UE & bearer
+                    ue_bearers = ue_up01.get("bearers", [])
+                    target_bearer = next(
+                        (b for b in ue_bearers if b.get("ul_teid") == expected_ul_teid),
+                        ue_bearers[0] if ue_bearers else None,
+                    )
+                    required_enriched_keys = (
+                        "target_ul_teid",
+                        "protocol",
+                        "rate_mode",
+                        "echo_loopback",
+                        "imsi",
+                        "ue_ip",
+                        "enb_id",
+                        "ebi",
+                        "qci",
+                        "is_endc_sgnb",
+                    )
+                    missing_enriched = [k for k in required_enriched_keys if k not in f10]
+                    up01_details["enriched_metadata"] = {k: f10.get(k) for k in required_enriched_keys}
+                    if missing_enriched:
+                        up01_findings.append(
+                            f"GET /api/v1/traffic/flows missing EnrichedTrafficFlow fields: {missing_enriched}"
+                        )
+                    if target_bearer is None:
+                        up01_findings.append(f"Could not find target bearer on UE {DEFAULT_IMSI} for UL TEID {expected_ul_teid}")
+                    else:
+                        expected_meta = {
+                            "target_ul_teid": target_bearer.get("ul_teid"),
+                            "protocol": "Udp",
+                            "rate_mode": {"Cbr": {"bps": 10_000_000}},
+                            "echo_loopback": True,
+                            "imsi": DEFAULT_IMSI,
+                            "ue_ip": ue_up01.get("ue_ip"),
+                            "enb_id": ue_up01.get("enb_id"),
+                            "ebi": target_bearer.get("ebi"),
+                            "qci": target_bearer.get("qci"),
+                            "is_endc_sgnb": target_bearer.get("is_endc_sgnb"),
+                        }
+                        if expected_ul_teid is not None and expected_meta["target_ul_teid"] != expected_ul_teid:
+                            up01_findings.append(
+                                f"Resolved target_ul_teid mismatch: POST config={expected_ul_teid}, UE bearer={expected_meta['target_ul_teid']}"
+                            )
+                        for key, want in expected_meta.items():
+                            got = f10.get(key)
+                            if got != want or type(got) is not type(want):
+                                up01_findings.append(
+                                    f"EnrichedTrafficFlow.{key} mismatch: got={got!r}, expected={want!r}"
+                                )
 
             results.append(
                 CaseResult(

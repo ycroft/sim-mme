@@ -606,7 +606,19 @@ async fn rest_api_pcap_metrics_webui_traffic_and_ws_events_end_to_end() {
 
     let list_flows = http_request(api_addr, "GET", "/api/v1/traffic/flows", None).await;
     assert_eq!(list_flows.status, 200);
-    assert_eq!(list_flows.json()["data"].as_array().expect("flows").len(), 1);
+    let list_flows_json = list_flows.json();
+    let flows_arr = list_flows_json["data"].as_array().expect("flows");
+    assert_eq!(flows_arr.len(), 1);
+    assert_eq!(flows_arr[0]["flow_id"], flow_id);
+    assert_eq!(flows_arr[0]["target_ul_teid"], ul_teid.value());
+    assert_eq!(flows_arr[0]["protocol"], "Udp");
+    assert_eq!(flows_arr[0]["payload_size"], 128);
+    assert_eq!(flows_arr[0]["echo_loopback"], false);
+    assert_eq!(flows_arr[0]["rate_mode"]["Cbr"]["bps"], 1_000_000);
+    assert_eq!(flows_arr[0]["imsi"], "001010000000001");
+    assert_eq!(flows_arr[0]["ue_ip"], "10.45.0.2");
+    assert_eq!(flows_arr[0]["ebi"], 5);
+    assert_eq!(flows_arr[0]["qci"], 9);
 
     // Live rate update via rate_mbps (MmeClient style) and explicit rate_mode
     let patch_mbps = http_request(
@@ -622,6 +634,13 @@ async fn rest_api_pcap_metrics_webui_traffic_and_ws_events_end_to_end() {
     assert_eq!(
         gtpu.flow_rate_mode(flow_id),
         Some(RateMode::Cbr { bps: 5_000_000 })
+    );
+
+    let list_after_mbps = http_request(api_addr, "GET", "/api/v1/traffic/flows", None).await;
+    assert_eq!(list_after_mbps.status, 200);
+    assert_eq!(
+        list_after_mbps.json()["data"][0]["rate_mode"]["Cbr"]["bps"],
+        5_000_000
     );
 
     let patch_mode = http_request(
@@ -770,12 +789,19 @@ async fn rest_api_pcap_metrics_webui_traffic_and_ws_events_end_to_end() {
         "view-subscribers",
         "view-config",
         "drawer-panel",
+        "drawer-resize-handle",
         "confirm-modal",
     ] {
         let needle = format!("id=\"{required_id}\"");
         assert!(
             html_text.contains(&needle),
             "index.html missing required NMS container {needle}"
+        );
+    }
+    for required_attr in ["data-ue-tab", "data-enb-tab"] {
+        assert!(
+            html_text.contains(required_attr),
+            "index.html missing required drawer tab attribute {required_attr}"
         );
     }
 
@@ -801,6 +827,10 @@ async fn rest_api_pcap_metrics_webui_traffic_and_ws_events_end_to_end() {
     assert!(js_text.contains("/disconnect"));
     assert!(js_text.contains("/bearers"));
     assert!(js_text.contains("data-flow-rate-apply"));
+    assert!(
+        js_text.contains("mme_ui_drawer_width"),
+        "app.js missing drawer width persistence key mme_ui_drawer_width"
+    );
     for control_endpoint in ["/config-update", "/overload", "/modify-context"] {
         assert!(
             js_text.contains(control_endpoint),
@@ -1985,6 +2015,221 @@ async fn events_history_endpoint_buffers_and_filters_without_ws_subscriber() {
             .is_some_and(|id| id.eq_ignore_ascii_case("0x00301"))
             && ev.topic.eq_ignore_ascii_case("s1ap")
     }));
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), api_handle).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), sctp_task).await;
+    gtpu.shutdown().await;
+}
+
+#[tokio::test]
+async fn enriched_traffic_flows_rest_and_ws_metadata_and_live_rate_update() {
+    let tmp = TempDirGuard::new("flow-meta");
+    let cfg = build_test_config(&tmp.path);
+    let gtpu = Arc::new(
+        GtpuUserPlane::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind gtpu"),
+    );
+    let sub = sample_subscriber("001010000000001");
+    let engine = MmeEngine::new(cfg, vec![sub.clone()], Arc::clone(&gtpu)).expect("new engine");
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (api_addr, api_handle) = spawn_api_server(
+        Arc::clone(&engine),
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        false,
+        shutdown_rx.clone(),
+    )
+    .await
+    .expect("spawn api server");
+
+    let hub = Arc::new(MemoryHub::new());
+    let mme_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 36412));
+    let enb_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 44001));
+    let sctp_cfg = UserspaceSctpConfig::default();
+    let listener =
+        UserspaceSctpListener::bind(hub.bind(mme_addr), sctp_cfg.clone()).expect("listener");
+
+    let serve_engine = Arc::clone(&engine);
+    let sctp_shutdown = shutdown_rx.clone();
+    let sctp_task = tokio::spawn(async move {
+        let _ = serve_engine
+            .serve_listener(Box::new(listener), sctp_shutdown)
+            .await;
+    });
+
+    // Connect eNB with explicit enb_name and attach UE so full UE/eNB/bearer context exists
+    let enb = UserspaceSctpClient::connect(hub.bind(enb_addr), mme_addr, sctp_cfg)
+        .await
+        .expect("enb connect");
+    let plmn = PlmnId::parse("001", "01").expect("plmn");
+    send_s1ap(
+        &enb,
+        0,
+        &S1SetupRequest {
+            global_enb_id: GlobalEnbId {
+                plmn,
+                enb_id: EnbId::Macro(0x00401),
+            },
+            enb_name: Some("FlowMeta-eNB".to_string()),
+            supported_tas: vec![SupportedTaItem {
+                tac: 1,
+                broadcast_plmns: vec![plmn],
+            }],
+            default_paging_drx: PagingDrx::V128,
+        }
+        .to_pdu(),
+    )
+    .await;
+    let _ = S1SetupResponse::from_pdu(&recv_s1ap(&enb).await).expect("S1SetupResponse");
+
+    let tai = Tai::new(plmn, 1);
+    let ecgi = EutranCgi {
+        plmn,
+        cell_id: 0x0040101,
+    };
+    attach_ue_over_sctp(&enb, &sub, 10, tai, ecgi).await;
+    let mut ue_summary = None;
+    for _ in 0..40 {
+        if let Some(u) = engine.get_ue(&sub.imsi) {
+            if u.emm_state == mme_core::EmmState::RegisteredConnected && !u.bearers.is_empty() {
+                ue_summary = Some(u);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let ue = ue_summary.expect("UE must reach RegisteredConnected with default bearer");
+    let expected_ue_ip = ue.ue_ip.expect("UE IP assigned").to_string();
+    let expected_ul_teid = ue.bearers[0].ul_teid.value();
+
+    // Start a traffic flow targeting the attached UE
+    let start_resp = http_request(
+        api_addr,
+        "POST",
+        "/api/v1/traffic/flows",
+        Some(&json!({
+            "imsi": "001010000000001",
+            "protocol": "Udp",
+            "payload_size": 256,
+            "rate_mode": { "Cbr": { "bps": 1_000_000 } },
+            "echo_loopback": true
+        })),
+    )
+    .await;
+    assert_eq!(start_resp.status, 200, "{}", start_resp.text());
+    let flow_id = start_resp.json()["data"]["flow_id"]
+        .as_u64()
+        .expect("flow_id") as u32;
+
+    let assert_enriched_flow = |flow: &Value, expected_bps: u64| {
+        // 100% backward compatibility: all 12 FlowStatsSnapshot fields present at top level
+        for field in [
+            "flow_id",
+            "tx_packets",
+            "tx_bytes",
+            "rx_packets",
+            "rx_bytes",
+            "lost_packets",
+            "out_of_order_packets",
+            "duplicate_packets",
+            "dl_bps",
+            "ul_bps",
+            "avg_rtt_us",
+            "tunnel_switches",
+        ] {
+            assert!(
+                flow.get(field).is_some(),
+                "missing top-level FlowStatsSnapshot field '{field}' in {flow}"
+            );
+        }
+        let compat_stats: mme_gtpu::FlowStatsSnapshot =
+            serde_json::from_value(flow.clone()).expect("must deserialize into FlowStatsSnapshot");
+        assert_eq!(compat_stats.flow_id, flow_id);
+
+        // Enriched flow config & UE/eNB/bearer correlation fields
+        assert_eq!(flow["target_ul_teid"], expected_ul_teid);
+        assert_eq!(flow["protocol"], "Udp");
+        assert_eq!(flow["rate_mode"]["Cbr"]["bps"], expected_bps);
+        assert_eq!(flow["payload_size"], 256);
+        assert_eq!(flow["echo_loopback"], true);
+        assert_eq!(flow["imsi"], "001010000000001");
+        assert_eq!(flow["ue_ip"], expected_ue_ip);
+        assert_eq!(flow["enb_id"], "0x00401");
+        assert_eq!(flow["enb_name"], "FlowMeta-eNB");
+        assert_eq!(flow["ebi"], 5);
+        assert_eq!(flow["qci"], 9);
+        assert_eq!(flow["is_endc_sgnb"], false);
+    };
+
+    // 1. Verify GET /api/v1/traffic/flows returns full enriched metadata
+    let rest_before = http_request(api_addr, "GET", "/api/v1/traffic/flows", None).await;
+    assert_eq!(rest_before.status, 200);
+    let rest_before_json = rest_before.json();
+    let rest_flows = rest_before_json["data"].as_array().expect("flows array");
+    assert_eq!(rest_flows.len(), 1);
+    assert_enriched_flow(&rest_flows[0], 1_000_000);
+
+    // 2. Connect WS subscribed to traffic topic and verify first snapshot includes full enriched metadata
+    let mut ws = MiniWsClient::connect(api_addr, "/api/v1/ws/events?topics=traffic").await;
+    let first_ws_text = tokio::time::timeout(Duration::from_secs(3), ws.next_text_message())
+        .await
+        .expect("ws traffic snapshot timeout");
+    let first_ws_val: Value = serde_json::from_str(&first_ws_text).expect("valid ws json");
+    assert_eq!(first_ws_val["topic"], "traffic");
+    let ws_flows = first_ws_val["flows"].as_array().expect("ws flows array");
+    assert_eq!(ws_flows.len(), 1);
+    assert_enriched_flow(&ws_flows[0], 1_000_000);
+
+    // 3. PATCH /api/v1/traffic/flows/:id via rate_mbps and verify both REST and WS reflect updated rate_mode
+    let patch_resp = http_request(
+        api_addr,
+        "PATCH",
+        &format!("/api/v1/traffic/flows/{flow_id}"),
+        Some(&json!({ "rate_mbps": 7.5 })),
+    )
+    .await;
+    assert_eq!(patch_resp.status, 200, "{}", patch_resp.text());
+    assert_eq!(patch_resp.json()["data"]["rate_mode"]["Cbr"]["bps"], 7_500_000);
+
+    let rest_after = http_request(api_addr, "GET", "/api/v1/traffic/flows", None).await;
+    assert_eq!(rest_after.status, 200);
+    let rest_after_json = rest_after.json();
+    let rest_after_flows = rest_after_json["data"].as_array().expect("flows array");
+    assert_eq!(rest_after_flows.len(), 1);
+    assert_enriched_flow(&rest_after_flows[0], 7_500_000);
+
+    let mut saw_updated_ws = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(text) = tokio::time::timeout(remaining, ws.next_text_message()).await {
+            let val: Value = serde_json::from_str(&text).expect("valid ws json");
+            if val["topic"] == "traffic" {
+                let flows = val["flows"].as_array().expect("ws flows array");
+                if flows.len() == 1 && flows[0]["rate_mode"]["Cbr"]["bps"] == 7_500_000 {
+                    assert_enriched_flow(&flows[0], 7_500_000);
+                    saw_updated_ws = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_updated_ws,
+        "expected WS topic=traffic message to reflect updated rate_mode 7_500_000 bps"
+    );
+
+    let stop_resp = http_request(
+        api_addr,
+        "DELETE",
+        &format!("/api/v1/traffic/flows/{flow_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(stop_resp.status, 200);
+    assert_eq!(stop_resp.json()["data"]["flow_id"], flow_id);
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), api_handle).await;

@@ -8,12 +8,11 @@ use axum::extract::{Query, State};
 use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
 use mme_core::{current_timestamp_ns, SignalingEvent};
-use mme_gtpu::FlowStatsSnapshot;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, warn};
 
-use crate::routes::AppState;
+use crate::routes::{list_enriched_traffic_flows, AppState, EnrichedTrafficFlow};
 
 /// Query parameters for `GET /api/v1/ws/events`.
 #[derive(Debug, Default, Deserialize)]
@@ -35,7 +34,7 @@ struct TrafficTelemetryMessage {
     topic: &'static str,
     timestamp_ns: u64,
     tunnels_active: usize,
-    flows: Vec<FlowStatsSnapshot>,
+    flows: Vec<EnrichedTrafficFlow>,
 }
 
 pub(crate) struct EventFilter {
@@ -187,8 +186,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState, filter: EventF
                 }
             }
             _ = traffic_ticker.tick(), if filter.include_traffic => {
-                let mut flows = state.engine.gtpu().list_flows();
-                flows.sort_by_key(|f| f.flow_id);
+                let flows = list_enriched_traffic_flows(&state.engine);
                 let msg = TrafficTelemetryMessage {
                     topic: "traffic",
                     timestamp_ns: current_timestamp_ns(),

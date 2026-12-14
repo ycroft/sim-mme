@@ -77,6 +77,8 @@
       "common.no": "否",
       "common.loading": "加载中...",
       "common.confirm_title": "确认操作",
+      "drawer.resize_tip": "拖动调整宽度 · 双击恢复默认",
+      "drawer.resize_aria": "调整抽屉宽度",
 
       // KPI Strip
       "kpi.enbs": "在线基站",
@@ -138,6 +140,9 @@
       "enbs.action.config_update": "下发 MME 配置更新",
       "enbs.action.overload_start": "启动过载控制",
       "enbs.action.overload_stop": "停止过载控制",
+      "enbs.drawer.tab.overview": "网元概览",
+      "enbs.drawer.tab.ues": "挂接终端",
+      "enbs.drawer.tab.control": "S1AP 运维控制",
       "enbs.drawer.info_title": "基站网元属性",
       "enbs.drawer.global_id": "Global eNB ID",
       "enbs.drawer.name": "基站名称",
@@ -210,6 +215,17 @@
       "ues.action_name.paging": "寻呼 (Paging)",
       "ues.action_name.release_context": "上下文释放 (Context Release)",
       "ues.action_name.detach": "去附着 (Detach)",
+      "ues.drawer.tab.overview": "概览与上下文",
+      "ues.drawer.tab.bearers": "承载管理",
+      "ues.drawer.tab.s1ap": "接入层 S1AP",
+      "ues.drawer.tab.nas": "非接入层 NAS",
+      "ues.drawer.quick_jump_title": "快捷跳转",
+      "ues.drawer.quick_jump_bearers": "当前共 {count} 条活跃承载，可管理 QoS 或新建专有承载",
+      "ues.drawer.quick_jump_idle": "当前处于 ECM-IDLE 空闲态，可前往接入层 S1AP 发起寻呼唤醒",
+      "ues.drawer.quick_jump_connected": "当前处于连接态，可在接入层 S1AP 修改 UE-AMBR 或释放上下文",
+      "ues.drawer.quick_jump_other": "当前状态：{state}，可在接入层 S1AP 查看或执行上下文控制",
+      "ues.drawer.quick_jump_open_bearers": "承载管理",
+      "ues.drawer.quick_jump_open_s1ap": "接入层 S1AP",
       "ues.drawer.context_title": "终端上下文信息",
       "ues.drawer.guti": "GUTI",
       "ues.drawer.mme_s1ap_id": "MME UE S1AP ID",
@@ -229,7 +245,39 @@
       "ues.drawer.mod_kenb": "新安全密钥 K_eNB (64 位 Hex，可选)",
       "ues.drawer.mod_kenb_placeholder": "留空则保持当前 K_eNB",
       "ues.drawer.ctrl_title": "控制面信令触发",
+      "ues.drawer.layer_esm_title": "会话与承载管理",
+      "ues.drawer.pill_esm": "NAS ESM + S1AP E-RAB",
+      "ues.drawer.layer_esm_desc": "协同管理 EPS 承载 QoS 与 S1-U E-RAB 隧道上下文（TS 24.301 / 36.413）",
+      "ues.drawer.layer_s1ap_title": "接入层 / S1 接口控制",
+      "ues.drawer.pill_s1ap": "AS · S1AP",
+      "ues.drawer.layer_s1ap_desc": "管理无线/S1 连接上下文、寻呼与 UE-AMBR，不注销 NAS 附着（TS 36.413，MME ↔ eNB）",
+      "ues.drawer.paging_title": "S1AP Paging（寻呼唤醒）",
+      "ues.drawer.paging_caption": "ECM-IDLE → ECM-CONNECTED",
+      "ues.drawer.paging_hint_idle": "当前处于空闲态，建议下发寻呼唤醒终端",
+      "ues.drawer.paging_hint_connected": "当前已处于连接态（可按需手动下发寻呼）",
+      "ues.drawer.paging_hint_other": "当前状态：{state}",
+      "ues.drawer.release_title": "UEContextReleaseCommand（释放 S1 上下文）",
+      "ues.drawer.release_caption": "ECM-CONNECTED → ECM-IDLE，保留 EMM 附着与 IP",
+      "ues.drawer.release_cause_aria": "选择 S1AP 释放原因 (Cause)",
+      "ues.cause.s1ap.user_inactivity": "RadioNetwork · UserInactivity（用户不活跃）",
+      "ues.cause.s1ap.radio_lost": "RadioNetwork · RadioConnectionWithUeLost（无线连接丢失）",
+      "ues.cause.s1ap.normal_release": "Nas · NormalRelease（正常释放）",
+      "ues.cause.s1ap.om_intervention": "Misc · OmIntervention（网管运维干预）",
+      "ues.drawer.modify_ctx_caption": "下发 UE-AMBR 或安全密钥 K_eNB 更新，不中断当前连接",
+      "ues.drawer.layer_emm_title": "非接入层移动性管理",
+      "ues.drawer.pill_emm": "NAS · EMM",
+      "ues.drawer.layer_emm_desc": "经由 DownlinkNASTransport 下发端到端加密 NAS 信令，注销附着并回收 IP 与隧道（TS 24.301，MME ↔ UE）",
+      "ues.drawer.detach_title": "NAS MT Detach Request（网络侧去附着）",
+      "ues.drawer.detach_caption": "强制注销终端附着会话，释放全部 EPS 承载与分配 IP",
+      "ues.drawer.detach_cause_aria": "选择 NAS EMM 去附着原因 (Cause)",
+      "ues.cause.emm.none": "默认：Re-attach Not Required（无 Cause）",
+      "ues.cause.emm.2": "#2 IMSI unknown in HSS",
+      "ues.cause.emm.3": "#3 Illegal UE",
+      "ues.cause.emm.7": "#7 EPS services not allowed",
+      "ues.cause.emm.10": "#10 Implicitly detached",
+      "ues.confirm.release_context": "确认向终端 {imsi} 下发 S1AP UE Context Release（原因：{cause}）？终端将转入 ECM-IDLE 空闲态，但保留 EMM 附着与终端 IP。",
       "ues.confirm.detach": "确认对终端 {imsi} 下发网络侧去附着 (MT Detach)？",
+      "ues.confirm.detach_with_cause": "确认对终端 {imsi} 下发 NAS MT Detach Request（{cause}）？该操作将注销附着并回收终端 IP 与全部 S1-U 隧道。",
       "ues.confirm.release_bearer": "确认释放终端 {imsi} 的承载 EBI {ebi}？",
 
       // View 4: Signaling & PCAPNG
@@ -296,6 +344,11 @@
       "traffic.subtitle": "按目标终端或 UL TEID 发起内置高吞吐下行灌包流，实时观测吞吐、丢包、RTT 与 EN-DC 隧道热切",
       "traffic.start_title": "创建 S1-U 下行灌包流",
       "traffic.form.target_ue": "目标终端 (IMSI)",
+      "traffic.form.target_bearer": "目标承载 (EBI / 隧道)",
+      "traffic.form.bearer_auto_manual": "自动 / 默认承载",
+      "traffic.form.bearer_auto_default": "自动（默认承载）",
+      "traffic.path.sgnb": "5G SgNB",
+      "traffic.path.menb": "4G MeNB",
       "traffic.form.manual_teid_opt": "-- 手动指定 UL TEID --",
       "traffic.form.manual_teid": "手动 UL TEID（选 IMSI 时留空）",
       "traffic.form.manual_teid_placeholder": "例如：1",
@@ -323,7 +376,12 @@
       "chart.status_line": "峰值: {peak} Mbps | 下行: {dl} Mbps | 上行: {ul} Mbps",
 
       "flows.title": "活跃与历史灌包流",
+      "flows.search_placeholder": "搜索流 ID / IMSI / 基站 / IP...",
       "flows.col.flow_id": "流 ID",
+      "flows.col.flow_mode": "流 / 模式",
+      "flows.col.target": "目标终端与承载",
+      "flows.col.throughput": "实时吞吐 (DL / UL)",
+      "flows.col.pkts": "收发包 (TX / RX)",
       "flows.col.dl_rate": "下行速率",
       "flows.col.ul_rate": "上行速率",
       "flows.col.tx_pkts": "发送包数",
@@ -332,9 +390,14 @@
       "flows.col.ooo_dup": "乱序 / 重复",
       "flows.col.avg_rtt": "平均 RTT",
       "flows.col.switches": "隧道热切",
+      "flows.col.switches_short": "热切",
       "flows.col.live_rate": "实时调速 (Mbps)",
+      "flows.col.controls": "实时调速与操作",
       "flows.col.action": "操作",
       "flows.empty": "暂无活跃灌包流",
+      "flows.empty_filter": "没有符合搜索条件的灌包流",
+      "flows.unassociated_teid": "手动 TEID（未关联终端）",
+      "flows.open_ue_title": "点击查看终端 {imsi} 详情",
       "flows.rate_placeholder": "Mbps",
       "flows.btn_set": "调速",
       "flows.btn_stop": "停止",
@@ -438,6 +501,8 @@
       "subs.drawer.add_title": "新增本地 USIM 用户",
       "subs.drawer.edit_title": "编辑本地 USIM 用户",
       "subs.drawer.subtitle": "支持 Milenage 与 XOR 鉴权向量，提交后即时生效",
+      "subs.drawer.group_auth": "鉴权与密钥参数 (USIM Credentials)",
+      "subs.drawer.group_profile": "业务签约与 QoS (Profile & EN-DC)",
       "subs.form.imsi": "IMSI（15 位数字）",
       "subs.form.imsi_placeholder": "例如：001010000000099",
       "subs.form.algo": "鉴权算法",
@@ -623,6 +688,8 @@
       "common.no": "No",
       "common.loading": "Loading...",
       "common.confirm_title": "Confirm Action",
+      "drawer.resize_tip": "Drag to resize · Double-click to reset",
+      "drawer.resize_aria": "Resize drawer width",
 
       // KPI Strip
       "kpi.enbs": "Online eNBs",
@@ -684,6 +751,9 @@
       "enbs.action.config_update": "Send MME Config Update",
       "enbs.action.overload_start": "Start Overload",
       "enbs.action.overload_stop": "Stop Overload",
+      "enbs.drawer.tab.overview": "Overview",
+      "enbs.drawer.tab.ues": "UEs",
+      "enbs.drawer.tab.control": "S1AP Control",
       "enbs.drawer.info_title": "Base Station Attributes",
       "enbs.drawer.global_id": "Global eNB ID",
       "enbs.drawer.name": "eNB Name",
@@ -756,6 +826,17 @@
       "ues.action_name.paging": "Paging",
       "ues.action_name.release_context": "Context Release",
       "ues.action_name.detach": "Detach",
+      "ues.drawer.tab.overview": "Overview",
+      "ues.drawer.tab.bearers": "Bearers",
+      "ues.drawer.tab.s1ap": "AS · S1AP",
+      "ues.drawer.tab.nas": "NAS · EMM",
+      "ues.drawer.quick_jump_title": "Quick Actions",
+      "ues.drawer.quick_jump_bearers": "{count} active EPS bearers — manage QoS or create dedicated bearers",
+      "ues.drawer.quick_jump_idle": "UE is ECM-IDLE — open AS · S1AP to send S1AP Paging",
+      "ues.drawer.quick_jump_connected": "UE is connected — modify UE-AMBR or release context in AS · S1AP",
+      "ues.drawer.quick_jump_other": "Current state: {state} — inspect or trigger context controls in AS · S1AP",
+      "ues.drawer.quick_jump_open_bearers": "Bearers",
+      "ues.drawer.quick_jump_open_s1ap": "AS · S1AP",
       "ues.drawer.context_title": "UE Context Summary",
       "ues.drawer.guti": "GUTI",
       "ues.drawer.mme_s1ap_id": "MME UE S1AP ID",
@@ -775,7 +856,39 @@
       "ues.drawer.mod_kenb": "New Security Key K_eNB (64 hex, optional)",
       "ues.drawer.mod_kenb_placeholder": "Leave blank to keep current K_eNB",
       "ues.drawer.ctrl_title": "Control Plane Procedures",
+      "ues.drawer.layer_esm_title": "Session & Bearer Management",
+      "ues.drawer.pill_esm": "NAS ESM + S1AP E-RAB",
+      "ues.drawer.layer_esm_desc": "Coordinate EPS bearer QoS and S1-U E-RAB tunnel contexts (TS 24.301 / 36.413)",
+      "ues.drawer.layer_s1ap_title": "Access Stratum / S1 Control",
+      "ues.drawer.pill_s1ap": "AS · S1AP",
+      "ues.drawer.layer_s1ap_desc": "Manage S1/ECM connection context, paging, and UE-AMBR without deregistering NAS attach (TS 36.413, MME ↔ eNB)",
+      "ues.drawer.paging_title": "S1AP Paging",
+      "ues.drawer.paging_caption": "ECM-IDLE → ECM-CONNECTED",
+      "ues.drawer.paging_hint_idle": "UE is ECM-IDLE — recommended to page and wake",
+      "ues.drawer.paging_hint_connected": "Already ECM-CONNECTED (optional manual trigger)",
+      "ues.drawer.paging_hint_other": "Current state: {state}",
+      "ues.drawer.release_title": "UEContextReleaseCommand",
+      "ues.drawer.release_caption": "ECM-CONNECTED → ECM-IDLE; keeps EMM attach & UE IP",
+      "ues.drawer.release_cause_aria": "Select S1AP Release Cause",
+      "ues.cause.s1ap.user_inactivity": "RadioNetwork · UserInactivity",
+      "ues.cause.s1ap.radio_lost": "RadioNetwork · RadioConnectionWithUeLost",
+      "ues.cause.s1ap.normal_release": "Nas · NormalRelease",
+      "ues.cause.s1ap.om_intervention": "Misc · OmIntervention",
+      "ues.drawer.modify_ctx_caption": "Update UE-AMBR or K_eNB security key without dropping the S1 connection",
+      "ues.drawer.layer_emm_title": "NAS Mobility Management",
+      "ues.drawer.pill_emm": "NAS · EMM",
+      "ues.drawer.layer_emm_desc": "Send end-to-end encrypted NAS signaling via DownlinkNASTransport; deregisters attach and reclaims IP & tunnels (TS 24.301, MME ↔ UE)",
+      "ues.drawer.detach_title": "NAS MT Detach Request",
+      "ues.drawer.detach_caption": "Deregister UE session and reclaim all EPS bearers and assigned IP",
+      "ues.drawer.detach_cause_aria": "Select NAS EMM Detach Cause",
+      "ues.cause.emm.none": "Default: Re-attach Not Required (No Cause)",
+      "ues.cause.emm.2": "#2 IMSI unknown in HSS",
+      "ues.cause.emm.3": "#3 Illegal UE",
+      "ues.cause.emm.7": "#7 EPS services not allowed",
+      "ues.cause.emm.10": "#10 Implicitly detached",
+      "ues.confirm.release_context": "Send S1AP UE Context Release for UE {imsi} (Cause: {cause})? The UE will transition to ECM-IDLE while keeping EMM attach and UE IP.",
       "ues.confirm.detach": "Trigger network-initiated MT Detach for UE {imsi}?",
+      "ues.confirm.detach_with_cause": "Send NAS MT Detach Request to UE {imsi} ({cause})? This deregisters the UE and reclaims its IP and S1-U tunnels.",
       "ues.confirm.release_bearer": "Release EPS bearer EBI {ebi} on UE {imsi}?",
 
       // View 4: Signaling & PCAPNG
@@ -842,6 +955,11 @@
       "traffic.subtitle": "Launch built-in high-throughput GTP-U downlink flows and observe real-time rate, loss, RTT, and EN-DC switches",
       "traffic.start_title": "Start S1-U Downlink Flow",
       "traffic.form.target_ue": "Target UE (IMSI)",
+      "traffic.form.target_bearer": "Target Bearer (EBI / Tunnel)",
+      "traffic.form.bearer_auto_manual": "Auto / Default Bearer",
+      "traffic.form.bearer_auto_default": "Auto (Default Bearer)",
+      "traffic.path.sgnb": "5G SgNB",
+      "traffic.path.menb": "4G MeNB",
       "traffic.form.manual_teid_opt": "-- Manual UL TEID --",
       "traffic.form.manual_teid": "Manual UL TEID (optional if IMSI set)",
       "traffic.form.manual_teid_placeholder": "e.g. 1",
@@ -869,7 +987,12 @@
       "chart.status_line": "Peak: {peak} Mbps | DL: {dl} Mbps | UL: {ul} Mbps",
 
       "flows.title": "Active & Historical Flows",
+      "flows.search_placeholder": "Search Flow ID / IMSI / eNB / IP...",
       "flows.col.flow_id": "Flow ID",
+      "flows.col.flow_mode": "Flow / Mode",
+      "flows.col.target": "Target UE & Bearer",
+      "flows.col.throughput": "Rate (DL / UL)",
+      "flows.col.pkts": "Packets (TX / RX)",
       "flows.col.dl_rate": "DL Rate",
       "flows.col.ul_rate": "UL Rate",
       "flows.col.tx_pkts": "TX Pkts",
@@ -878,9 +1001,14 @@
       "flows.col.ooo_dup": "OOO / Dup",
       "flows.col.avg_rtt": "Avg RTT",
       "flows.col.switches": "EN-DC Switches",
+      "flows.col.switches_short": "HO",
       "flows.col.live_rate": "Live Rate (Mbps)",
+      "flows.col.controls": "Live Rate & Controls",
       "flows.col.action": "Action",
       "flows.empty": "No active traffic flows",
+      "flows.empty_filter": "No traffic flows match current search",
+      "flows.unassociated_teid": "Manual TEID (unassociated)",
+      "flows.open_ue_title": "Inspect UE {imsi} details",
       "flows.rate_placeholder": "Mbps",
       "flows.btn_set": "Set",
       "flows.btn_stop": "Stop",
@@ -984,6 +1112,8 @@
       "subs.drawer.add_title": "Add Local USIM Subscriber",
       "subs.drawer.edit_title": "Edit Local USIM Subscriber",
       "subs.drawer.subtitle": "Supports Milenage and XOR authentication; changes take effect immediately",
+      "subs.drawer.group_auth": "USIM Credentials",
+      "subs.drawer.group_profile": "Profile & EN-DC",
       "subs.form.imsi": "IMSI (15 digits)",
       "subs.form.imsi_placeholder": "e.g. 001010000000099",
       "subs.form.algo": "Auth Algorithm",
@@ -1100,15 +1230,22 @@
   };
 
   function readStoredLang() {
+    let stored = null;
     try {
-      if (typeof localStorage !== "undefined") {
-        const stored = localStorage.getItem(STORAGE_KEY);
-        if (stored && Object.prototype.hasOwnProperty.call(DICTIONARIES, stored)) {
-          return stored;
-        }
+      if (
+        typeof window !== "undefined" &&
+        window.__mmeUiStorage &&
+        typeof window.__mmeUiStorage.get === "function"
+      ) {
+        stored = window.__mmeUiStorage.get(STORAGE_KEY);
+      } else if (typeof localStorage !== "undefined") {
+        stored = localStorage.getItem(STORAGE_KEY);
       }
     } catch (_) {
       // Ignore storage access errors in restricted contexts.
+    }
+    if (stored && Object.prototype.hasOwnProperty.call(DICTIONARIES, stored)) {
+      return stored;
     }
     return DEFAULT_LANG;
   }
@@ -1186,7 +1323,13 @@
     }
     currentLang = lang;
     try {
-      if (typeof localStorage !== "undefined") {
+      if (
+        typeof window !== "undefined" &&
+        window.__mmeUiStorage &&
+        typeof window.__mmeUiStorage.set === "function"
+      ) {
+        window.__mmeUiStorage.set(STORAGE_KEY, lang);
+      } else if (typeof localStorage !== "undefined") {
         localStorage.setItem(STORAGE_KEY, lang);
       }
     } catch (_) {

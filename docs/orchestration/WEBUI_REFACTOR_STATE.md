@@ -32,6 +32,13 @@
 | **6A** | `FIX-EVENTS-API` | `BACKEND-EVENTS` (`self`) | `DONE` | `crates/mme-core/src/engine.rs`, `crates/mme-api/src/{routes.rs,ws.rs}`, `crates/mme-api/tests/api_integration.rs` | 已落地 512 条环形缓冲与 `GET /api/v1/events`（`mme-core`+`mme-api` **21/21 PASS**、clippy 0 warnings、0 生产 panic） |
 | **6B** | `FIX-UI-FALLBACK` | `UI-RESILIENCE` (`self`) | `DONE` | `web/app.js`, `web/i18n.js`, `web/style.css` | 已修复 `switchView` 全视图刷新、接入 `GET /api/v1/events` 冷启动回填+HTTP 轮询降级、S1-U 吞吐 HTTP 自动补点与顶栏 `HTTP 轮询` 状态（`web-check` **508** 键 PASS、0 硬编码色值） |
 | **6C** | `VERIFY-WAVE6` | `E2E-TEST-ENGINEER` + `browser` QA | `DONE` | `scripts/system_test_webui_api.py` + 实机浏览器 | **PASS**（`web-check` **508** 键、`cargo test --workspace` **238/238**、`mme-core`/`mme-api` clippy 0 warnings、`system_test_webui_api.py` **24/24** 含 `ST-UI-04b`；实机浏览器冷启动直切信令页 **PASS** + 真实 HTTP-only 代理阻断 WS 降级实测 **PASS**） |
+| **7A** | `FLOW-META-API` | `BACKEND-FLOW-META` (`self`) | `DONE` | `crates/mme-gtpu/src/engine.rs`, `crates/mme-api/src/{routes.rs,ws.rs}`, `crates/mme-api/tests/api_integration.rs` | 已落地 `EnrichedTrafficFlow` 12 项元信息 + `list_flows_with_config` 实时速率同步（`mme-gtpu`+`mme-api` **39/39 PASS**、`mme-api` clippy 0 warnings、0 生产 panic） |
+| **7B** | `UI-DOMAIN-PRO` | `UI-DOMAIN-UPGRADE` (`self`) | `DONE` | `web/index.html`, `web/style.css`, `web/i18n.js`, `web/app.js` | 已按 3GPP 协议分层重构 UE 抽屉（`NAS ESM + S1AP E-RAB` / `AS · S1AP` / `NAS · EMM` + Cause 选择）并重构 S1-U 9 列流表与按承载启动器（`web-check` **555** 对称键 PASS、0 硬编码色值） |
+| **7C** | `VERIFY-WAVE7` | `ADVERSARIAL-AUDITOR` + `E2E` + `browser` QA | `DONE` | `scripts/system_test_webui_api.py` + 实机浏览器 | **PASS**（对抗审计清零唯一 `W7-01` 竞态、`web-check` **555** 键、`cargo test --workspace` **240/240**、`mme-api` clippy 0 warnings、真机 `system_test_webui_api.py` **24/24** 含 `EnrichedTrafficFlow` 10 字段校验；实机浏览器 1280px 视觉与交互全绿 + Side Panel 预览已刷新） |
+| **8A** | `DRAWER-TABS-RESIZE` | `UI-DRAWER-TABS` (`self`) | `DONE` | `web/index.html`, `web/style.css`, `web/i18n.js`, `web/app.js` | 已落地 UE 固定摘要头 + 4 页签、eNB 3 页签、统一故障/HSS 抽屉与左边缘拖拽调宽（`mme_ui_drawer_width` 持久化、双击还原、键盘支持；`web-check` **572** 键 PASS、0 硬编码色值、`mme-api` 单测 PASS） |
+| **8B** | `AUDIT-WAVE8` | `ADVERSARIAL-AUDITOR-W8` (`research`) | `DONE` | 只读 | **FAIL（1 HIGH / 1 MEDIUM / 2 LOW，0 XSS / 0 CSS 硬编码）** — 已登记 `W8-01`..`W8-04` 交由子代理清零 |
+| **8C** | `E2E-WAVE8` | `E2E-TEST-ENGINEER-W8` (`self`) | `DONE` | `crates/mme-api/tests/api_integration.rs`, `scripts/system_test_webui_api.py` | **PASS**（已补齐 `drawer-resize-handle`/`data-ue-tab`/`data-enb-tab`/`mme_ui_drawer_width` 断言；`web-check` **572** 键、`cargo test --workspace` **240/240**、`mme-api` clippy 0 warnings、真机 `system_test_webui_api.py` **24/24**） |
+| **8D** | `BROWSER-PREVIEW-W8` | `UI-DRAWER-TABS` 修复 + 复审 + `browser` QA + 预览刷新 | `DONE` | 修复 `W8-01`..`W8-04` + 实机浏览器 + 预览 | **PASS**（复审 `W8-01`..`W8-04` 4/4 PASS、`web-check` **573** 键、`mme-api` 单测 PASS；实机浏览器验证 UE 4 页签 / eNB 3 页签 / 故障与 HSS 统一抽屉 / 拖拽调宽 `560→740px` 刷新持久化与双击还原 `560px` 全通过、0 控制台错误；Side Panel 预览已刷新） |
 
 ---
 
@@ -63,6 +70,11 @@
 | `LIVE-01` | 用户实测 | **CRITICAL** | `switchView("signaling")` 漏调 `renderSignaling()`，导致从侧栏切换信令页时即便内存已有事件也显示空态占位 | `web/app.js` | `CLOSED` | Wave 6C 冷启动直切信令页 **PASS** |
 | `LIVE-02` | 用户实测 | **CRITICAL** | `S1-U 吞吐图` (`state.chartHistory`) 与信令流强依赖 WebSocket，在代理/WS 受限环境下无 HTTP 轮询降级，永远卡在“正在等待...” | `web/app.js`, `crates/mme-api` | `CLOSED` | Wave 6C 真实 HTTP-only 代理阻断 WS 降级实测 **PASS**（信令增量 + 9.94/9.93 Mbps 实时曲线） |
 | `LIVE-03` | 用户实测 | **HIGH** | `MmeEngine` 仅有实时 `broadcast::channel` 无历史环形缓冲，先接入基站/终端后打开网管或按 F5 刷新时信令页一片空白 | `crates/mme-core/src/engine.rs`, `crates/mme-api/src/routes.rs` | `CLOSED` | Wave 6C Rust 单测 + `ST-UI-04b` + 浏览器冷启动 **PASS** |
+| `W7-01` | Wave 7C | **MEDIUM** | `[data-open-ue-drawer]` / `openUeDrawer` 在点击刚去附着或刚接入流内 IMSI 时存在缓存与 API 竞态 | `web/app.js` | `CLOSED` | 增加 `ueDrawerRequestSeq` 与 404 显式 Toast 闭环，复检 **PASS** |
+| `W8-01` | Wave 8B | **HIGH** | `initDrawerResize()` 缺少 `lostpointercapture`/`window.blur`/`closeDrawer` 清理及 `e.buttons === 0` 防护，Esc/切窗可能残留 `drawer-resizing` 或悬浮误拖 | `web/app.js` | `CLOSED` | Wave 8D 复审 + 浏览器实测 **PASS** |
+| `W8-02` | Wave 8B | **MEDIUM** | 拖拽使用绝对 `innerWidth - clientX` 易在双击手柄时触发微跳误点遮罩关闭抽屉，且零位移点击也持久化宽度 | `web/app.js` | `CLOSED` | Wave 8D 复审 + 双击还原实测 **PASS** |
+| `W8-03` | Wave 8B | **LOW** | 临时缩窄浏览器窗口后 `window.resize` 永久覆写用户偏好的 `state.drawerWidth` | `web/app.js` | `CLOSED` | Wave 8D 复审 **PASS** |
+| `W8-04` | Wave 8B | **LOW** | `#ue-overview-quick-jump` 对 `auth_pending`/`deregistered` 等非空闲过渡态仍显示“已连接”文案 | `web/app.js`, `web/i18n.js` | `CLOSED` | Wave 8D 复审 **PASS** |
 
 ---
 
